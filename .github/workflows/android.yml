@@ -1,4 +1,4 @@
-# 构建 Android 壳（WebView + 前台服务保活），固定 release 签名，产物上传为 workflow artifact（不建 Release）
+# 构建 Android 壳（WebView + 前台服务保活），固定 release 签名；只验证构建与签名，不再上传会过期的 workflow artifact（APK 发布只走 Release 永久附件）
 name: Build Android APK
 
 on:
@@ -49,8 +49,3 @@ jobs:
           BT=$(ls -d "$SDK"/build-tools/* | sort -V | tail -n1)
           "$BT/apksigner" verify --print-certs "$APK"
           sha256sum "$APK"
-      - name: Upload APK artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: phone-cam-android-release
-          path: android/app/build/outputs/apk/release/app-release.apk

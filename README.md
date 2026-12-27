@@ -33,7 +33,7 @@
 - 壳是 WebView 加载同一个线上摄像头页（`https://hana-ame.github.io/phone-cam/cam.html`），复用全部网页功能；额外起一个 `camera|microphone` 类型的前台服务（`KeepAliveService`）+ `PARTIAL_WAKE_LOCK` + `WifiLock`，并在权限回调里放行摄像头/麦克风，锁屏后服务仍持有摄像头使用权、CPU/Wi-Fi 不休眠。
 - APK 由 GitHub Actions 构建并挂在 Release 上（如 `v0.2.1` 的 `phone-cam-android-v0.2.1.apk`，固定 release 签名，直接安装；允许「安装未知来源应用」）。
 - 签名：GitHub Actions Secrets 里的固定 keystore（RSA 2048，有效期 100 年）做 release 签名，后续版本可覆盖升级；`v0.2.0` 是临时 debug 签名，与后续版本签名不同，若装过需卸载一次再装新包。
-- 过期说明：GitHub Release 上的 APK/zip 资产不会过期（只要仓库/Release 不删）；Actions 里的 workflow artifact 默认 90 天过期，但发布产物以 Release 附件为准，不依赖 artifact；GitHub Secrets 也不会自动过期。
+- 过期说明：GitHub Release 上的 APK/zip 资产不会过期（只要仓库/Release 不删）；Actions workflow artifact 默认 90 天过期且无法设成永久（公开仓库上限 90 天），所以 **APK 不通过 artifact 分发**——`Build Android APK` 只做构建/签名校验，`Release phone-cam` 直接把构建产物 `gh release upload` 到 Release，不依赖 artifact；GitHub Secrets 也不会自动过期。artifact 过期不会影响 Release 下载，也不会改变签名 key（固定 keystore 在 Secrets 里），因此不需要卸载重装。
 - 使用：打开 App → 允许摄像头/麦克风/通知权限（会自动出现「手机摄像头正在运行」常驻通知）→ 点「开启摄像头」→ 按电源键熄屏即可；通知栏「停止」或划掉任务可结束。
 - 手机厂商省电策略（小米/华为/OPPO 等）可能仍会杀后台：把本 App 加入电池优化白名单 / 允许后台运行 / 允许自启动；最好插电。
 - 注意：如果个别机型 WebView 在锁屏时仍暂停摄像头（厂商 WebView 差异），说明需要下一步的纯原生 Camera2 服务版本（不依赖 WebView）；当前先以壳版验证。
