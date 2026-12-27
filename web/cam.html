@@ -44,7 +44,8 @@
       </label>
       <label>画质
         <select id="qualitySel">
-          <option value="720">高清 720p</option>
+          <option value="1080">超清 1080p</option>
+          <option value="720" selected>高清 720p</option>
           <option value="480">省流 480p</option>
           <option value="360">更低 360p</option>
         </select>
@@ -100,6 +101,12 @@
       <div class="cam-bottom">
         <div class="live-room">房间码 <b id="liveRoom"></b> · <a href="#" id="copyLinkBtn2">复制观看链接</a></div>
         <div class="cam-actions">
+          <select id="qualitySelLive" title="画质" aria-label="画质">
+            <option value="1080">1080p</option>
+            <option value="720" selected>720p</option>
+            <option value="480">480p</option>
+            <option value="360">360p</option>
+          </select>
           <button id="switchLocalBtn" class="small">翻镜头</button>
           <button id="restartBtn" class="small">重启页面</button>
         </div>

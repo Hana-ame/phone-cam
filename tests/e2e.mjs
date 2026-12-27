@@ -114,10 +114,15 @@ try {
   await viewer.waitFor(`document.getElementById('remoteVideo').videoWidth > 0`, 12000, 'remote video frames');
   const vs = await viewer.eval(`(() => { const v = document.getElementById('remoteVideo'); return { w: v.videoWidth, h: v.videoHeight, rs: v.readyState, tracks: v.srcObject ? v.srcObject.getTracks().map(t => t.kind + ':' + t.readyState).join(',') : '' }; })()`);
   check('viewer receives video', vs.w > 0 && vs.h > 0, JSON.stringify(vs));
+  const cap = await cam.eval(`(() => { const pv = document.getElementById('preview'); return { w: pv.videoWidth, h: pv.videoHeight, quality: window.__pcamCam.quality }; })()`);
+  check('camera capture is 720p', cap.w >= 1280 && cap.h >= 720, JSON.stringify(cap));
 
   // 3. 摄像头端应已接听，且收到观看端的音频轨
   const cs = await cam.eval(`(() => { const s = window.__pcamCam; const e = [...s.calls.values()][0]; return { calls: s.calls.size, hasAudioEl: !!(e && e.audioEl), monitor: !!(e && e.monitor), status: document.getElementById('camStatus').textContent }; })()`);
   check('cam answered & got remote audio', cs.calls === 1 && cs.hasAudioEl, JSON.stringify(cs));
+  await cam.waitFor(`(() => { const s = window.__pcamCam; const e = [...s.calls.values()][0]; const pc = e && e.call.peerConnection; const sender = pc && pc.getSenders().find(x => x.track && x.track.kind === 'video'); if (!sender) return false; const p = sender.getParameters(); return !!(p.encodings && p.encodings[0] && p.encodings[0].maxBitrate === 4000000 && p.degradationPreference === 'maintain-resolution'); })()`, 8000, 'sender tuned (4Mbps + maintain-resolution)');
+  const tune = await cam.eval(`(() => { const s = window.__pcamCam; const e = [...s.calls.values()][0]; const pc = e && e.call.peerConnection; const sender = pc && pc.getSenders().find(x => x.track && x.track.kind === 'video'); const p = sender.getParameters(); return { maxBitrate: p.encodings[0].maxBitrate, maxFramerate: p.encodings[0].maxFramerate, deg: p.degradationPreference, hint: sender.track.contentHint }; })()`);
+  check('sender tuned for quality', tune.maxBitrate === 4000000 && tune.deg === 'maintain-resolution' && tune.maxFramerate === 30, JSON.stringify(tune));
 
   // 4. 按住说话：按下 → micTrack.enabled = true；松开 → false
   await viewer.eval(`document.getElementById('pttBtn').dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, pointerId: 1 }))`);
@@ -179,6 +184,14 @@ try {
   const recEnd = await cam.eval(`({ active: !!(window.__pcamCam.rec.recorder && window.__pcamCam.rec.recorder.state === 'recording'), totalSaved: window.__pcamCam.rec.totalSaved, count: window.__pcamCam.rec.count, used: window.__pcamCam.rec.used, cap: window.__pcamCam.rec.capBytes })`);
   check('recording still active after reconnect', recEnd.active === true && recEnd.totalSaved >= 3 && recEnd.used <= recEnd.cap, JSON.stringify(recEnd));
 
+  // 7. 观看端切画质 480p → 手机重新采集 854x480 并续录
+  await viewer.eval(`(() => { const q = document.getElementById('qualitySelViewer'); q.value = '480'; q.dispatchEvent(new Event('change', { bubbles: true })); return true; })()`);
+  await cam.waitFor(`window.__pcamCam.quality === '480'`, 12000, 'quality switched to 480');
+  await viewer.waitFor(`document.getElementById('remoteVideo').videoWidth === 854 && document.getElementById('remoteVideo').videoHeight === 480`, 12000, 'viewer sees 854x480');
+  await cam.waitFor(`!!(window.__pcamCam.rec.recorder && window.__pcamCam.rec.recorder.state === 'recording')`, 8000, 'recording resumes after quality switch');
+  const q2 = await viewer.eval(`({ w: document.getElementById('remoteVideo').videoWidth, h: document.getElementById('remoteVideo').videoHeight, q: window.__pcamCam ? '' : document.getElementById('qualitySelViewer').value })`);
+  check('quality switch → 480p captured & streamed', q2.w === 854 && q2.h === 480, JSON.stringify(q2));
+
   const errs = [...cam.errors().map((s) => '[cam] ' + s), ...viewer.errors().map((s) => '[viewer] ' + s)];
   check('no page errors', errs.length === 0, errs.slice(0, 6).join(' | '));
 } catch (e) {
@@ -191,4 +204,8 @@ try {
 const failed = results.filter((r) => !r.ok).length;
 console.log(`\n${results.length - failed}/${results.length} passed`);
 cam.close(); viewer.close();
+// 测试完一定关掉两端标签页（否则页面里的音视频会继续跑）
+for (const t of [camTab, viewerTab]) {
+  try { await fetch(`http://127.0.0.1:${CDP}/json/close/${t.id}`); } catch (e) {}
+}
 process.exit(failed ? 1 : 0);

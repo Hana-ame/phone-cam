@@ -14,10 +14,13 @@
   const $ = (id) => document.getElementById(id);
   const LS_KEY = 'pcam.room.v1';
 
+  // 采集分辨率 / 帧率 / 推流码率上限 / 本机录像码率
+  // 之前的问题：width/height 只用 ideal 会落回低分辨率；fps 15 偏低；WebRTC 未设码率上限+默认 balanced 会为了保帧率压分辨率
   const QUALITY = {
-    '720': { w: 1280, h: 720, fps: 15, label: '720p' },
-    '480': { w: 854, h: 480, fps: 15, label: '480p' },
-    '360': { w: 640, h: 360, fps: 12, label: '360p' },
+    '1080': { w: 1920, h: 1080, fps: 30, bitrate: 6000000, recBitrate: 4500000, label: '1080p' },
+    '720': { w: 1280, h: 720, fps: 30, bitrate: 4000000, recBitrate: 3000000, label: '720p' },
+    '480': { w: 854, h: 480, fps: 30, bitrate: 2000000, recBitrate: 1500000, label: '480p' },
+    '360': { w: 640, h: 360, fps: 24, bitrate: 1000000, recBitrate: 800000, label: '360p' },
   };
 
   // 本地滚动录像用的编码候选（Chrome/Edge Android 首选 webm vp8+opus）
@@ -66,6 +69,8 @@
     switching: false,
     restartingVideo: false,
     lastLogs: [],
+    lastStatsLogAt: 0,
+    lastOutStats: null,
     // 本地滚动录像状态（OPFS /recordings 下分段 webm，超过 capBytes 自动删最旧）
     rec: {
       enabled: true,
@@ -172,13 +177,66 @@
   }
 
   // ---------------- 媒体 ----------------
-  function videoConstraints(facing, q) {
-    return {
-      facingMode: { ideal: facing },
-      width: { ideal: q.w },
-      height: { ideal: q.h },
-      frameRate: { ideal: q.fps, max: 30 },
-    };
+  function trackDims(track) {
+    let s = {};
+    try { s = track.getSettings ? track.getSettings() : {}; } catch (e) {}
+    return { w: s.width || 0, h: s.height || 0, fps: s.frameRate || 0 };
+  }
+
+  function logVideoTrack(track, q, how) {
+    const d = trackDims(track);
+    let text = '摄像头 ' + d.w + 'x' + d.h + ' @ ' + (d.fps ? Math.round(d.fps) : '?') + 'fps';
+    if (d.w && d.h && d.w * d.h < q.w * q.h * 0.85) {
+      text += '（请求 ' + q.label + '，设备只给到这一档' + (how ? '，' + how : '') + '）';
+    }
+    log(text);
+  }
+
+  // 尽量拿到真实请求的分辨率：先 exact（手机竖屏时轨道宽高可能互换，两个方向都试），再退回 ideal。
+  // 只用 ideal 时 Chrome/Android 经常落回 640×360 / 640×480，这是「画质好烂」的主因之一。
+  async function acquireVideo(facing, q) {
+    const fm = { ideal: facing };
+    const attempts = [
+      { how: 'exact', c: { facingMode: fm, width: { exact: q.w }, height: { exact: q.h }, frameRate: { ideal: q.fps } } },
+      { how: 'exact-rot', c: { facingMode: fm, width: { exact: q.h }, height: { exact: q.w }, frameRate: { ideal: q.fps } } },
+      { how: 'ideal', c: { facingMode: fm, width: { ideal: q.w }, height: { ideal: q.h }, aspectRatio: { ideal: q.w / q.h }, frameRate: { ideal: q.fps } } },
+    ];
+    let lastErr = null;
+    for (const a of attempts) {
+      try {
+        const st = await navigator.mediaDevices.getUserMedia({ video: a.c, audio: false });
+        const vt = st.getVideoTracks()[0];
+        if (!vt) { st.getTracks().forEach((t) => { try { t.stop(); } catch (e) {} }); continue; }
+        try { vt.contentHint = 'detail'; } catch (e) {}
+        logVideoTrack(vt, q, a.how);
+        return vt;
+      } catch (e) {
+        lastErr = e;
+      }
+    }
+    throw lastErr || new Error('无法打开摄像头');
+  }
+
+  // 给正在通话的视频 sender 设码率上限 + 保持分辨率（默认 balanced 在带宽/CPU 吃紧时会先砍分辨率）
+  async function tuneVideoSender(pc) {
+    if (!pc) return;
+    const q = QUALITY[S.quality] || QUALITY['720'];
+    for (const sender of pc.getSenders()) {
+      if (!sender.track || sender.track.kind !== 'video') continue;
+      try {
+        const params = sender.getParameters();
+        if (!params.encodings || !params.encodings.length) params.encodings = [{}];
+        params.encodings[0].maxBitrate = q.bitrate;
+        params.encodings[0].maxFramerate = q.fps;
+        try { params.degradationPreference = 'maintain-resolution'; } catch (e) {}
+        try {
+          await sender.setParameters(params);
+        } catch (e) {
+          try { delete params.degradationPreference; await sender.setParameters(params); }
+          catch (e2) { log('设置视频码率失败: ' + (e2 && e2.message || e2)); }
+        }
+      } catch (e) { /* 某些浏览器不支持 getParameters/setParameters，忽略 */ }
+    }
   }
 
   function stopStream() {
@@ -192,8 +250,7 @@
 
   async function startMedia() {
     const q = QUALITY[S.quality];
-    const st = await navigator.mediaDevices.getUserMedia({ video: videoConstraints(S.facing, q), audio: false });
-    const vt = st.getVideoTracks()[0];
+    const vt = await acquireVideo(S.facing, q);
     vt.onended = onVideoEnded;
     S.stream = new MediaStream([vt]);
     S.audioTrack = null;
@@ -236,6 +293,7 @@
           try { await sender.replaceTrack(newTrack); } catch (err) { log('replaceTrack 失败: ' + (err && err.message)); }
         }
       }
+      await tuneVideoSender(pc);
     }
     const pv = $('preview');
     if (pv) {
@@ -251,8 +309,7 @@
     try {
       const next = S.facing === 'environment' ? 'user' : 'environment';
       const q = QUALITY[S.quality];
-      const st = await navigator.mediaDevices.getUserMedia({ video: videoConstraints(next, q), audio: false });
-      const nt = st.getVideoTracks()[0];
+      const nt = await acquireVideo(next, q);
       await applyVideoTrack(nt);
       S.facing = next;
       const sel = $('facingSel'); if (sel) sel.value = next;
@@ -273,8 +330,8 @@
     S.restartingVideo = true;
     try {
       const q = QUALITY[S.quality];
-      const st = await navigator.mediaDevices.getUserMedia({ video: videoConstraints(S.facing, q), audio: false });
-      await applyVideoTrack(st.getVideoTracks()[0]);
+      const vt = await acquireVideo(S.facing, q);
+      await applyVideoTrack(vt);
       log('摄像头已重启');
       S.restartingVideo = false;
     } catch (e) {
@@ -295,12 +352,19 @@
   async function setQuality(value) {
     const q = QUALITY[value];
     if (!q) throw new Error('无效画质: ' + value);
-    const vt = S.stream && S.stream.getVideoTracks()[0];
-    if (!vt) throw new Error('没有视频轨');
-    await vt.applyConstraints({ width: { ideal: q.w }, height: { ideal: q.h }, frameRate: { ideal: q.fps } });
-    S.quality = value;
-    const sel = $('qualitySel'); if (sel) sel.value = value;
-    log('画质切换: ' + q.label);
+    if (S.switching) throw new Error('正在切换中');
+    S.switching = true;
+    try {
+      // 重新拿一路对应分辨率的流（applyConstraints 在部分安卓机上不生效 / 不保证分辨率）
+      const vt = await acquireVideo(S.facing, q);
+      S.quality = value;
+      const sel = $('qualitySel'); if (sel) sel.value = value;
+      const sel2 = $('qualitySelLive'); if (sel2) sel2.value = value;
+      await applyVideoTrack(vt);
+      log('画质切换: ' + q.label + ' · 推流上限 ' + Math.round(q.bitrate / 1000) + ' kbps');
+    } finally {
+      S.switching = false;
+    }
   }
 
   // ---------------- 本地录像：分段写 OPFS + storage 轮转（超上限删最旧） ----------------
@@ -399,12 +463,14 @@
     if (R.recorder) return;
     const vt = S.stream.getVideoTracks()[0];
     if (!vt || vt.readyState !== 'live') return;
+    const q = QUALITY[S.quality] || QUALITY['720'];
+    const vbps = Math.round(q.recBitrate || 2500000);
     let rec;
     try {
       rec = new MediaRecorder(S.stream, {
         mimeType: R.mime,
-        videoBitsPerSecond: 1200000,
-        audioBitsPerSecond: 64000,
+        videoBitsPerSecond: vbps,
+        audioBitsPerSecond: 96000,
       });
     } catch (e) {
       log('启动录像失败: ' + (e && e.message || e));
@@ -511,8 +577,9 @@
       R.ext = R.mime.indexOf('mp4') >= 0 ? 'mp4' : 'webm';
       R.supported = true;
       await refreshRecStats();
+      const rq = QUALITY[S.quality] || QUALITY['720'];
       log('本地录像就绪: ' + R.mime + ' · 分段 ' + (R.segMs / 1000) + 's · 上限 ' +
-        P.fmtBytes(R.capBytes) + ' · 已有 ' + R.count + ' 段 ' + P.fmtBytes(R.used));
+        P.fmtBytes(R.capBytes) + ' · 录像码率 ' + Math.round((rq.recBitrate || 0) / 1000) + ' kbps · 已有 ' + R.count + ' 段 ' + P.fmtBytes(R.used));
       updateRecBadge();
       if (R.enabled) startSegment();
     } catch (e) {
@@ -753,12 +820,14 @@
     });
     try {
       call.answer(S.stream);
-      log('接听观看端: ' + call.peer);
+      const pc0 = call.peerConnection;
+      log('接听观看端: ' + call.peer + (pc0 ? '（转接器 ' + pc0.getTransceivers().length + '）' : ''));
     } catch (e) {
       log('answer 失败: ' + (e && e.message || e));
       cleanupCall(cid);
       return;
     }
+    tuneVideoSender(call.peerConnection);
     renderStatus();
   }
 
@@ -827,6 +896,41 @@
   }
 
   // ---------------- 心跳自检 ----------------
+  // 把手机端实际推流参数打进日志，用来判断画质受限于采集分辨率 / 码率 / 带宽 / CPU
+  async function logSenderStats() {
+    const entry = S.calls.values().next().value;
+    if (!entry) return;
+    const pc = entry.call && entry.call.peerConnection;
+    if (!pc) return;
+    try {
+      const stats = await pc.getStats();
+      let out = null;
+      let pair = null;
+      const codecs = {};
+      stats.forEach((r) => {
+        if (r.type === 'codec') codecs[r.id] = r;
+        if (r.type === 'outbound-rtp' && (r.kind === 'video' || r.mediaType === 'video')) out = r;
+        if (r.type === 'candidate-pair' && r.state === 'succeeded') pair = r;
+      });
+      if (!out) return;
+      const now = Date.now();
+      let kbps = 0;
+      const prev = S.lastOutStats;
+      if (prev && out.bytesSent >= prev.bytes) {
+        const dt = (now - prev.at) / 1000;
+        if (dt > 0) kbps = Math.round((out.bytesSent - prev.bytes) * 8 / 1000 / dt);
+      }
+      S.lastOutStats = { at: now, bytes: out.bytesSent || 0 };
+      const c = out.codecId && codecs[out.codecId];
+      const codec = c ? String(c.mimeType || '').replace(/^video\//i, '') : '?';
+      const bwe = pair && pair.availableOutgoingBitrate ? ' · 上行可用 ' + Math.round(pair.availableOutgoingBitrate / 1000) + ' kbps' : '';
+      log('推流: ' + (out.frameWidth || '?') + 'x' + (out.frameHeight || '?') + ' @ ' + Math.round(out.framesPerSecond || 0) +
+        'fps · ' + kbps + ' kbps · ' + codec +
+        (out.encoderImplementation ? ' (' + out.encoderImplementation + ')' : '') +
+        ' · 限速=' + (out.qualityLimitationReason || 'none') + bwe);
+    } catch (e) {}
+  }
+
   function startHeartbeat() {
     clearInterval(S.hbTimer);
     S.hbTimer = setInterval(tick, 5000);
@@ -853,6 +957,15 @@
     const vt = S.stream && S.stream.getVideoTracks()[0];
     if (!vt || vt.readyState === 'ended') restartVideo();
     ensureRecorderAlive();
+
+    if (S.calls.size) {
+      if (Date.now() - (S.lastStatsLogAt || 0) > 15000) {
+        S.lastStatsLogAt = Date.now();
+        logSenderStats();
+      }
+    } else {
+      S.lastOutStats = null;
+    }
   }
 
   // ---------------- 启动 / 页面 ----------------
@@ -914,6 +1027,13 @@
 
     $('facingSel').value = S.facing;
     $('qualitySel').value = S.quality;
+    const qLive = $('qualitySelLive');
+    if (qLive) {
+      qLive.value = S.quality;
+      qLive.addEventListener('change', () => {
+        setQuality(qLive.value).catch((e) => { qLive.value = S.quality; toast(e.message || String(e)); });
+      });
+    }
     renderRoom();
 
     $('startBtn').addEventListener('click', start);

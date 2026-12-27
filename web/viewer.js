@@ -351,12 +351,17 @@
       if (msg.ok) {
         if (msg.facing) toast('镜头已切换：' + (msg.facing === 'user' ? '前置' : '后置'));
         else if (msg.torch !== undefined) toast(msg.torch ? '手电筒已开' : '手电筒已关');
-        else if (msg.quality) toast('画质已切换到 ' + msg.quality + 'p');
+        else if (msg.quality) {
+          const qs = $('qualitySelViewer'); if (qs) qs.value = msg.quality;
+          toast('画质已切换到 ' + msg.quality + 'p');
+        }
       } else {
         toast('手机端：' + (msg.error || '指令失败'));
       }
     } else if (msg.type === 'hello-ack') {
-      log('手机端已应答：房间 ' + msg.room + ' · ' + JSON.stringify(msg.state || {}));
+      const st = msg.state || {};
+      if (st.quality) { const qs = $('qualitySelViewer'); if (qs) qs.value = st.quality; }
+      log('手机端已应答：房间 ' + msg.room + ' · ' + JSON.stringify(st));
     } else if (msg.type === 'rec-list') {
       S.recItems = Array.isArray(msg.items) ? msg.items : [];
       S.recSupported = msg.supported !== false;
@@ -658,18 +663,25 @@
       const kbps = dt > 0 ? Math.round((inb.bytesReceived - S.lastBytes) * 8 / 1000 / dt) : 0;
       S.lastBytes = inb.bytesReceived;
       S.lastStatsAt = now;
-      $('statsBox').textContent =
-        '画面 ' + (inb.frameWidth || '?') + '×' + (inb.frameHeight || '?') +
+      const statsLine = '画面 ' + (inb.frameWidth || '?') + '×' + (inb.frameHeight || '?') +
         ' · ' + Math.round(inb.framesPerSecond || 0) + ' fps' +
         ' · 约 ' + kbps + ' kbps' +
         ' · 丢包 ' + (inb.packetsLost || 0) +
+        (inb.decoderImplementation ? ' · 解码 ' + inb.decoderImplementation : '') +
         (rtt !== null ? (' · RTT ' + Math.round(rtt * 1000) + ' ms') : '');
+      $('statsBox').textContent = statsLine;
     } catch (e) { /* ignore */ }
   }
 
   function init() {
     $('connectBtn').addEventListener('click', connect);
     $('roomInput').addEventListener('keydown', (e) => { if (e.key === 'Enter') connect(); });
+    const qSel = $('qualitySelViewer');
+    if (qSel) {
+      qSel.addEventListener('change', () => {
+        if (sendCmd('set-quality', { value: qSel.value })) toast('正在切换画质到 ' + qSel.value + 'p…');
+      });
+    }
     $('muteBtn').addEventListener('click', toggleMute);
     $('switchBtn').addEventListener('click', () => sendCmd('switch-camera'));
     $('torchBtn').addEventListener('click', () => {

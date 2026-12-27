@@ -12,9 +12,13 @@
 - **连接**：PeerJS 信令（默认 `0.peerjs.com` 公开 broker）。摄像头端固定 peer id = `pcam-<12位房间码>`；观看端输入房间码或打开观看链接即可。
 - **串流**：观看端发起 `peer.call`，摄像头端 `call.answer(摄像头流)` 回传视频 + 手机麦克风（环境声）；同一条连接里双向语音。
 - **远程喊话**：观看端「按住说话」（或空格键）才打开观看端麦克风轨，松手关闭；摄像头端显示「🔊 远程正在喊话」并外放。
-- **远程指令**（DataConnection）：切换前后镜头、手电筒、画质 720p/480p/360p、查询状态。
+- **远程指令**（DataConnection）：切换前后镜头、手电筒、画质 1080p/720p/480p/360p、查询状态；摄像头端直播页和观看端都有画质下拉框，可随时切换。
+- **画质**：
+  - 采集用 `exact` 强制真实请求分辨率（竖屏方向互换兜底，不支持才退回 `ideal`），默认 720p@30fps，避免手机 Chrome 用 `ideal` 时落回 640×360 / 640×480。
+  - WebRTC 发送端设 `maxBitrate`（720p 4 Mbps / 1080p 6 Mbps / 480p 2 Mbps / 360p 1 Mbps）+ `maxFramerate` + `degradationPreference='maintain-resolution'` + `contentHint='detail'`，避免默认 balanced 为了保帧率砍分辨率。
+  - 手机端日志每 15 秒打一行 `推流: 1280x720 @ 30fps · xxx kbps · VP8/H264 · 限速=none/bandwidth/cpu · 上行可用 ...`，用来判断受限于采集、带宽还是 CPU；观看端「状态」显示收到分辨率/帧率/码率/丢包/RTT/解码器。
 - **本机滚动录像（storage 轮转）**：
-  - 摄像头端 `MediaRecorder` 分段录制（默认 60 秒/段，可选 30 秒/1/3/5 分钟），每段写成 `recordings/rec-YYYYMMDD-HHMMSS-mmm.webm` 存到浏览器 OPFS。
+  - 摄像头端 `MediaRecorder` 分段录制（默认 60 秒/段，可选 30 秒/1/3/5 分钟），每段写成 `recordings/rec-YYYYMMDD-HHMMSS-mmm.webm` 存到浏览器 OPFS。录像码率跟随画质档位（720p 3 Mbps / 1080p 4.5 Mbps / 480p 1.5 Mbps / 360p 0.8 Mbps，之前固定 1.2 Mbps 偏糊）。
   - 总大小超过容量上限（512MB / 1GB / 2GB / 4GB / 8GB，默认 2GB）时自动删除最旧的段（`rotateStorage`）。
   - 观看端面板可列录像、下载并回放（DataConnection 分块传输，带背压）、删除。
   - 启动时申请 `navigator.storage.persist()`，尽量避免被系统回收。
@@ -44,17 +48,25 @@
 node tests/static-server.mjs 8123
 
 # 2) headless Edge（假摄像头/假麦克风），另开一个终端
-msedge --headless=new --remote-debugging-port=9333 \
+#    必须加 --mute-audio：假设备的测试声音不会外放；测试脚本结束会自动关闭两端标签页
+msedge --headless=new --mute-audio --remote-debugging-port=9333 \
   --user-data-dir=/tmp/pcam-edge-test \
   --use-fake-ui-for-media-stream --use-fake-device-for-media-stream \
   --autoplay-policy=no-user-gesture-required about:blank
 
-# 3) 联调（覆盖：双端连接、视频到达、双向音频轨、按住说话、本地录像与轮转、观看端列表/下载/回放、切镜头续录、信令断开重连）
+# 3) 联调（覆盖：双端连接、720p 采集+发送端码率、双向音频轨、按住说话、本地录像与轮转、观看端列表/下载/回放、切镜头续录、信令断开重连、切画质 480p）
 node tests/e2e.mjs 9333 8123
 ```
 
 - 测试用 URL 参数：`cam.html?room=<room>&autostart=1&seg=3&capmb=1`（`seg` 分段秒数，`capmb` 容量上限 MB；`rec=0` 关闭录像）。
 - 调试对象：`window.__pcamCam`（摄像头端状态，含 `rec`）、`window.__pcamViewer`（观看端状态）。
+
+## 画质排查
+
+如果觉得画面糊：
+1. 观看端点「状态」看实际收到的 `画面 W×H · fps · kbps`。分辨率低（如 640×360）说明手机采集没拿到高分辨率；码率低 / `丢包` 高说明网络带宽不够（P2P 直连带宽受限时 WebRTC 会自适应降质量；手机端日志 `限速=bandwidth` 可确认）。
+2. 手机端打开「运行日志」看 `摄像头 1280x720 @ 30fps` 与每 15 秒的 `推流: ... 限速=none/bandwidth/cpu`。`限速=cpu` 说明手机同时采集+推流+录像编码扛不住，可把画质降到 480p 或关掉录像。
+3. 画质下拉框在摄像头端直播页底部和观看端控制栏都能切（1080p 需要手机摄像头支持和更高上行带宽，1080p 推流上限 6 Mbps、录像 4.5 Mbps，2GB 容量约 60 分钟）。
 
 ## 部署 / 发布（全部走 GitHub Actions，本机不构建）
 
