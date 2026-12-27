@@ -2,6 +2,8 @@ plugins {
     id 'com.android.application'
 }
 
+def signingEnv = System.getenv()
+
 android {
     namespace 'com.hanaame.phonecam'
     compileSdk 34
@@ -10,8 +12,19 @@ android {
         applicationId 'com.hanaame.phonecam'
         minSdk 26
         targetSdk 34
-        versionCode 2
-        versionName '0.2.0'
+        versionCode 3
+        versionName '0.2.1'
+    }
+
+    signingConfigs {
+        release {
+            if (signingEnv.KEYSTORE_PATH && signingEnv.KEYSTORE_PASSWORD && signingEnv.KEY_ALIAS && signingEnv.KEY_PASSWORD) {
+                storeFile file(signingEnv.KEYSTORE_PATH)
+                storePassword signingEnv.KEYSTORE_PASSWORD
+                keyAlias signingEnv.KEY_ALIAS
+                keyPassword signingEnv.KEY_PASSWORD
+            }
+        }
     }
 
     buildTypes {
@@ -20,6 +33,7 @@ android {
         }
         release {
             minifyEnabled false
+            signingConfig signingConfigs.release
         }
     }
 

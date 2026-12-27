@@ -73,15 +73,35 @@ jobs:
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.9'
-      - name: Build Android debug APK
-        run: gradle -p android assembleDebug --no-daemon
+      - name: Decode signing keystore
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+        run: |
+          set -euo pipefail
+          if [ -z "$KEYSTORE_B64" ]; then echo "missing ANDROID_KEYSTORE_B64 secret"; exit 1; fi
+          echo "$KEYSTORE_B64" | base64 --decode > "$RUNNER_TEMP/phone-cam-release.jks"
+      - name: Build signed release APK
+        env:
+          KEYSTORE_PATH: ${{ runner.temp }}/phone-cam-release.jks
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: gradle -p android assembleRelease --no-daemon
+      - name: Verify APK signature
+        run: |
+          set -euo pipefail
+          APK=android/app/build/outputs/apk/release/app-release.apk
+          SDK="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          BT=$(ls -d "$SDK"/build-tools/* | sort -V | tail -n1)
+          "$BT/apksigner" verify --print-certs "$APK"
+          sha256sum "$APK"
       - name: Stage APK
         env:
           TAG: ${{ needs.release.outputs.tag }}
         run: |
           set -euo pipefail
           mkdir -p dist
-          cp android/app/build/outputs/apk/debug/app-debug.apk "dist/phone-cam-android-${TAG}.apk"
+          cp android/app/build/outputs/apk/release/app-release.apk "dist/phone-cam-android-${TAG}.apk"
           (cd dist && sha256sum "phone-cam-android-${TAG}.apk" > "phone-cam-android-${TAG}.apk.sha256")
           ls -l dist
       - name: Upload APK to GitHub Release

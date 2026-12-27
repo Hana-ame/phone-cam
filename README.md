@@ -31,7 +31,8 @@
 网页 / PWA 受浏览器限制，手机锁屏后无法继续用摄像头（必须前台常亮）。要**息屏也能继续推流 + 录像**，用同仓库 `android/` 的 Android 壳：
 
 - 壳是 WebView 加载同一个线上摄像头页（`https://hana-ame.github.io/phone-cam/cam.html`），复用全部网页功能；额外起一个 `camera|microphone` 类型的前台服务（`KeepAliveService`）+ `PARTIAL_WAKE_LOCK` + `WifiLock`，并在权限回调里放行摄像头/麦克风，锁屏后服务仍持有摄像头使用权、CPU/Wi-Fi 不休眠。
-- APK 由 GitHub Actions 构建并挂在 Release 上（如 `v0.2.0` 的 `phone-cam-android-v0.2.0.apk`，debug 签名，直接安装；允许「安装未知来源应用」）。
+- APK 由 GitHub Actions 构建并挂在 Release 上（如 `v0.2.1` 的 `phone-cam-android-v0.2.1.apk`，固定 release 签名，直接安装；允许「安装未知来源应用」）。
+- 签名：GitHub Actions Secrets 里的固定 keystore（RSA 2048，有效期 100 年）做 release 签名，后续版本可覆盖升级；`v0.2.0` 是临时 debug 签名，与后续版本签名不同，若装过需卸载一次再装新包。
 - 使用：打开 App → 允许摄像头/麦克风/通知权限（会自动出现「手机摄像头正在运行」常驻通知）→ 点「开启摄像头」→ 按电源键熄屏即可；通知栏「停止」或划掉任务可结束。
 - 手机厂商省电策略（小米/华为/OPPO 等）可能仍会杀后台：把本 App 加入电池优化白名单 / 允许后台运行 / 允许自启动；最好插电。
 - 注意：如果个别机型 WebView 在锁屏时仍暂停摄像头（厂商 WebView 差异），说明需要下一步的纯原生 Camera2 服务版本（不依赖 WebView）；当前先以壳版验证。
