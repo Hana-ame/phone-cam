@@ -699,6 +699,14 @@
     });
     $('disconnectBtn').addEventListener('click', disconnect);
     $('recRefreshBtn').addEventListener('click', () => requestRecList(false));
+    $('recClearBtn').addEventListener('click', () => {
+      if (!S.dataConn || !S.dataConn.open) { toast('还没连上手机，稍候再试'); return; }
+      if (!window.confirm('确定清空手机上的全部录像？此操作不可恢复')) return;
+      try {
+        S.dataConn.send({ type: 'rec', action: 'clear' });
+        setRecMeta('正在清空手机录像…');
+      } catch (e) { toast('发送失败'); }
+    });
     $('recList').addEventListener('click', (e) => {
       const btn = e.target && e.target.closest ? e.target.closest('button[data-act]') : null;
       if (!btn) return;

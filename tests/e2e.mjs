@@ -192,6 +192,17 @@ try {
   const q2 = await viewer.eval(`({ w: document.getElementById('remoteVideo').videoWidth, h: document.getElementById('remoteVideo').videoHeight, q: window.__pcamCam ? '' : document.getElementById('qualitySelViewer').value })`);
   check('quality switch → 480p captured & streamed', q2.w === 854 && q2.h === 480, JSON.stringify(q2));
 
+  // 8. 观看端「清空」录像 → 手机 OPFS 清空（先停掉滚动，避免新分段干扰）
+  await cam.eval(`(() => { const R = window.__pcamCam.rec; R.enabled = false; clearTimeout(R.segTimer); if (R.recorder && R.recorder.state !== 'inactive') R.recorder.stop(); return true; })()`);
+  await cam.waitFor(`!window.__pcamCam.rec.recorder`, 8000, 'recorder stopped for clear test');
+  await sleep(1500);
+  await viewer.eval(`(() => { window.confirm = () => true; document.getElementById('recClearBtn').click(); return true; })()`);
+  await viewer.waitFor(`window.__pcamViewer.recItems.length === 0`, 10000, 'viewer rec list empty after clear');
+  await cam.waitFor(`window.__pcamCam.rec.count === 0 && window.__pcamCam.rec.used === 0`, 8000, 'cam storage cleared');
+  const cleared = await viewer.eval(`({ items: window.__pcamViewer.recItems.length, meta: document.getElementById('recMeta').textContent })`);
+  const camCleared = await cam.eval(`({ count: window.__pcamCam.rec.count, used: window.__pcamCam.rec.used })`);
+  check('clear recordings frees storage', cleared.items === 0 && camCleared.count === 0 && camCleared.used === 0, JSON.stringify(cleared) + ' ' + JSON.stringify(camCleared));
+
   const errs = [...cam.errors().map((s) => '[cam] ' + s), ...viewer.errors().map((s) => '[viewer] ' + s)];
   check('no page errors', errs.length === 0, errs.slice(0, 6).join(' | '));
 } catch (e) {

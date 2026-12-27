@@ -19,9 +19,9 @@
   - 手机端日志每 15 秒打一行 `推流: 1280x720 @ 30fps · xxx kbps · VP8/H264 · 限速=none/bandwidth/cpu · 上行可用 ...`，用来判断受限于采集、带宽还是 CPU；观看端「状态」显示收到分辨率/帧率/码率/丢包/RTT/解码器。
 - **本机滚动录像（storage 轮转）**：
   - 摄像头端 `MediaRecorder` 分段录制（默认 60 秒/段，可选 30 秒/1/3/5 分钟），每段写成 `recordings/rec-YYYYMMDD-HHMMSS-mmm.webm` 存到浏览器 OPFS。录像码率跟随画质档位（720p 3 Mbps / 1080p 4.5 Mbps / 480p 1.5 Mbps / 360p 0.8 Mbps，之前固定 1.2 Mbps 偏糊）。
-  - 总大小超过容量上限（512MB / 1GB / 2GB / 4GB / 8GB，默认 2GB）时自动删除最旧的段（`rotateStorage`）。
+  - 总大小超过容量上限（512MB / 1GB / 2GB / 4GB / 8GB，默认 2GB）时自动删除最旧的段（`rotateStorage`）。**先腾空间再写**（写之前按「已有 + 新段 ≤ 上限」删旧），写入遇 QuotaExceededError 会自动删最旧重试最多 3 次；页面启动时如果已有录像超上限会立刻清一次；观看端录像面板有「清空」按钮可一键删除手机上的全部录像。
   - 观看端面板可列录像、下载并回放（DataConnection 分块传输，带背压）、删除。
-  - 启动时申请 `navigator.storage.persist()`，尽量避免被系统回收。
+  - 启动时申请 `navigator.storage.persist()`，尽量避免被系统回收；启动日志会打印 `站点存储: 已用 / 配额（录像 X）`。
 - **自愈**：信令断线 `reconnect()` / `unavailable-id` 退避重建；画面 9 秒不前进自动重拨；视频轨结束自动重启摄像头；切换镜头/重连期间录像自动收尾并续段。
 - **PWA**：添加到主屏幕；Service Worker 联网优先、断网回退缓存。
 - **屏幕常亮**：Wake Lock（页面在前台时）。
@@ -33,6 +33,7 @@
 - 壳是 WebView 加载同一个线上摄像头页（`https://hana-ame.github.io/phone-cam/cam.html`），复用全部网页功能；额外起一个 `camera|microphone` 类型的前台服务（`KeepAliveService`）+ `PARTIAL_WAKE_LOCK` + `WifiLock`，并在权限回调里放行摄像头/麦克风，锁屏后服务仍持有摄像头使用权、CPU/Wi-Fi 不休眠。
 - APK 由 GitHub Actions 构建并挂在 Release 上（如 `v0.2.1` 的 `phone-cam-android-v0.2.1.apk`，固定 release 签名，直接安装；允许「安装未知来源应用」）。
 - 签名：GitHub Actions Secrets 里的固定 keystore（RSA 2048，有效期 100 年）做 release 签名，后续版本可覆盖升级；`v0.2.0` 是临时 debug 签名，与后续版本签名不同，若装过需卸载一次再装新包。
+- 过期说明：GitHub Release 上的 APK/zip 资产不会过期（只要仓库/Release 不删）；Actions 里的 workflow artifact 默认 90 天过期，但发布产物以 Release 附件为准，不依赖 artifact；GitHub Secrets 也不会自动过期。
 - 使用：打开 App → 允许摄像头/麦克风/通知权限（会自动出现「手机摄像头正在运行」常驻通知）→ 点「开启摄像头」→ 按电源键熄屏即可；通知栏「停止」或划掉任务可结束。
 - 手机厂商省电策略（小米/华为/OPPO 等）可能仍会杀后台：把本 App 加入电池优化白名单 / 允许后台运行 / 允许自启动；最好插电。
 - 注意：如果个别机型 WebView 在锁屏时仍暂停摄像头（厂商 WebView 差异），说明需要下一步的纯原生 Camera2 服务版本（不依赖 WebView）；当前先以壳版验证。

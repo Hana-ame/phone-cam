@@ -417,19 +417,23 @@
     return items;
   }
 
-  async function rotateStorage() {
+  // reserveBytes：还要再写进来的大小；keepName：不能删的文件名（刚写的当前段）
+  async function rotateStorage(reserveBytes, keepName) {
     const R = S.rec;
     if (!R.dir) return;
+    const reserve = Math.max(0, Number(reserveBytes) || 0);
     const items = await listRecFiles();
     let total = items.reduce((s, x) => s + x.size, 0);
     let changed = false;
-    for (let i = 0; i < items.length && total > R.capBytes; i++) {
+    for (let i = 0; i < items.length && total + reserve > R.capBytes; i++) {
+      const it = items[i];
+      if (keepName && it.name === keepName) continue;
       try {
-        await R.dir.removeEntry(items[i].name);
-        total -= items[i].size;
+        await R.dir.removeEntry(it.name);
+        total -= it.size;
         R.totalDeleted += 1;
         changed = true;
-        log('录像轮转：删除最旧 ' + items[i].name + ' (' + P.fmtBytes(items[i].size) + ')');
+        log('录像轮转：删除最旧 ' + it.name + ' (' + P.fmtBytes(it.size) + ')');
       } catch (e) {
         log('删除旧录像失败: ' + (e && e.message || e));
       }
@@ -440,16 +444,54 @@
     }
   }
 
+  async function deleteOldestRecording(keepName) {
+    const R = S.rec;
+    if (!R.dir) return 0;
+    const items = await listRecFiles();
+    for (const it of items) {
+      if (keepName && it.name === keepName) continue;
+      try {
+        await R.dir.removeEntry(it.name);
+        R.totalDeleted += 1;
+        log('录像轮转：删除最旧 ' + it.name + ' (' + P.fmtBytes(it.size) + ')');
+        return it.size;
+      } catch (e) {
+        log('删除旧录像失败: ' + (e && e.message || e));
+      }
+    }
+    return 0;
+  }
+
   async function saveSegment(name, blob) {
     const R = S.rec;
     if (!R.dir) return;
-    const fh = await R.dir.getFileHandle(name, { create: true });
-    const w = await fh.createWritable();
-    await w.write(blob);
-    await w.close();
+    // 先腾空间再写：以前是先写后删，浏览器存储配额满时写入失败、轮转永远跑不到
+    await rotateStorage(blob.size, name);
+    let lastErr = null;
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      try {
+        const fh = await R.dir.getFileHandle(name, { create: true });
+        const w = await fh.createWritable();
+        await w.write(blob);
+        await w.close();
+        lastErr = null;
+        break;
+      } catch (e) {
+        lastErr = e;
+        const quota = e && (e.name === 'QuotaExceededError' || e.code === 22 || /quota/i.test(e.message || ''));
+        log('写入录像失败(' + attempt + '/3): ' + (e && e.message || e));
+        if (!quota || attempt >= 3) break;
+        const freed = await deleteOldestRecording(name);
+        if (!freed) break;
+      }
+    }
+    if (lastErr) {
+      try { await R.dir.removeEntry(name); } catch (e) {}
+      throw lastErr;
+    }
     R.totalSaved += 1;
     R.lastSize = blob.size;
-    await rotateStorage();
+    await rotateStorage(0, name);
     await refreshRecStats();
     log('录像已保存 ' + name + ' ' + P.fmtBytes(blob.size));
     for (const c of S.dataConns) {
@@ -577,6 +619,18 @@
       R.ext = R.mime.indexOf('mp4') >= 0 ? 'mp4' : 'webm';
       R.supported = true;
       await refreshRecStats();
+      // 启动时先按上限清一次（比如上次改小了上限 / 上次写入失败留下超量旧文件）
+      if (R.used > R.capBytes) {
+        await rotateStorage(0);
+        await refreshRecStats();
+      }
+      try {
+        if (navigator.storage && navigator.storage.estimate) {
+          const est = await navigator.storage.estimate();
+          log('站点存储: 已用 ' + P.fmtBytes(est.usage || 0) + ' / 配额 ' + P.fmtBytes(est.quota || 0) +
+            '（录像 ' + P.fmtBytes(R.used) + '）');
+        }
+      } catch (e) {}
       const rq = QUALITY[S.quality] || QUALITY['720'];
       log('本地录像就绪: ' + R.mime + ' · 分段 ' + (R.segMs / 1000) + 's · 上限 ' +
         P.fmtBytes(R.capBytes) + ' · 录像码率 ' + Math.round((rq.recBitrate || 0) / 1000) + ' kbps · 已有 ' + R.count + ' 段 ' + P.fmtBytes(R.used));
@@ -790,6 +844,23 @@
           if (!P.REC_NAME_RE.test(name)) throw new Error('非法文件名');
           if (!S.rec.dir) throw new Error('本机录像不可用');
           await S.rec.dir.removeEntry(name);
+          await sendRecList(conn);
+        } else if (action === 'clear') {
+          if (!S.rec.dir) throw new Error('本机录像不可用');
+          const items = await listRecFiles();
+          let removed = 0;
+          for (const it of items) {
+            try {
+              await S.rec.dir.removeEntry(it.name);
+              removed += 1;
+              S.rec.totalDeleted += 1;
+            } catch (e) { /* 可能刚被轮转删掉 */ }
+          }
+          await refreshRecStats();
+          log('已清空本机录像: 删除 ' + removed + ' 段，当前 ' + S.rec.count + ' 段 ' + P.fmtBytes(S.rec.used));
+          for (const c of S.dataConns) {
+            sendJson(c, { type: 'rec-updated', used: S.rec.used, cap: S.rec.capBytes, count: S.rec.count });
+          }
           await sendRecList(conn);
         } else {
           throw new Error('未知录像操作');

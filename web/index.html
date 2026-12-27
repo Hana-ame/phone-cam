@@ -9,7 +9,7 @@
   <meta name="apple-mobile-web-app-title" content="手机摄像头 · 观看端">
   <title>手机摄像头 · 观看端</title>
   <link rel="icon" type="image/png" sizes="192x192" href="icons/icon-192.png">
-  <link rel="stylesheet" href="style.css">
+  <link rel="stylesheet" href="style.css?v=022">
 </head>
 <body class="viewer">
 <div id="app">
@@ -62,6 +62,7 @@
         <b>手机录像（本机 storage 轮转）</b>
         <span id="recMeta" class="rec-meta">连接后显示</span>
         <button id="recRefreshBtn" class="small">刷新</button>
+        <button id="recClearBtn" class="small">清空</button>
       </div>
       <div id="recList" class="rec-list"><div class="rec-empty">点「刷新」查看手机上的录像</div></div>
     </section>
@@ -81,7 +82,7 @@
 
 <div id="toast" class="toast" hidden></div>
 <script src="vendor/peerjs.min.js"></script>
-<script src="common.js"></script>
-<script src="viewer.js"></script>
+<script src="common.js?v=022"></script>
+<script src="viewer.js?v=022"></script>
 </body>
 </html>

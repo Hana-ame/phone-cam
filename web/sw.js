@@ -1,5 +1,5 @@
 /* 手机摄像头 · Service Worker：联网优先、断网回退缓存（页面外壳），保证更新能立刻生效 */
-const CACHE = 'pcam-v3';
+const CACHE = 'pcam-v4';
 const ASSETS = [
   './',
   './index.html',
