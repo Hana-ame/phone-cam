@@ -192,16 +192,30 @@ try {
   const q2 = await viewer.eval(`({ w: document.getElementById('remoteVideo').videoWidth, h: document.getElementById('remoteVideo').videoHeight, q: window.__pcamCam ? '' : document.getElementById('qualitySelViewer').value })`);
   check('quality switch → 480p captured & streamed', q2.w === 854 && q2.h === 480, JSON.stringify(q2));
 
-  // 8. 观看端「清空」录像 → 手机 OPFS 清空（先停掉滚动，避免新分段干扰）
-  await cam.eval(`(() => { const R = window.__pcamCam.rec; R.enabled = false; clearTimeout(R.segTimer); if (R.recorder && R.recorder.state !== 'inactive') R.recorder.stop(); return true; })()`);
-  await cam.waitFor(`!window.__pcamCam.rec.recorder`, 8000, 'recorder stopped for clear test');
-  await sleep(1500);
+  // 7b. 单段超过上限：丢弃本段，不能删光历史录像
+  const over0 = await cam.eval(`(async () => { const R = window.__pcamCam.rec; const names = []; for await (const e of R.dir.values()) if (/^rec-/.test(e.name)) names.push(e.name); return { saved: R.totalSaved, cap: R.capBytes, names: names.sort(), used: R.used }; })()`);
+  await cam.eval(`(() => { const R = window.__pcamCam.rec; R._origCap = R.capBytes; R.capBytes = 1024; return true; })()`);
+  await sleep(4800);
+  const over1 = await cam.eval(`(async () => { const R = window.__pcamCam.rec; const names = []; for await (const e of R.dir.values()) if (/^rec-/.test(e.name)) names.push(e.name); return { saved: R.totalSaved, names: names.sort(), used: R.used, active: !!(R.recorder && R.recorder.state === 'recording') }; })()`);
+  check('oversized segment dropped without deleting history', over0.names.length >= 1 && over1.saved === over0.saved && over1.names.join(',') === over0.names.join(',') && over1.active, JSON.stringify(over0) + ' -> ' + JSON.stringify(over1));
+  await cam.eval(`(() => { const R = window.__pcamCam.rec; R.capBytes = R._origCap; delete R._origCap; return true; })()`);
+
+  // 8. 录制中「清空」：旧分段不能复活、清空后录像继续、只出现清空后的新分段
+  const beforeClear = await cam.eval(`(async () => { const R = window.__pcamCam.rec; const names = []; for await (const e of R.dir.values()) if (/^rec-/.test(e.name)) names.push(e.name); return { names: names.sort(), active: !!(R.recorder && R.recorder.state === 'recording') }; })()`);
   await viewer.eval(`(() => { window.confirm = () => true; document.getElementById('recClearBtn').click(); return true; })()`);
-  await viewer.waitFor(`window.__pcamViewer.recItems.length === 0`, 10000, 'viewer rec list empty after clear');
-  await cam.waitFor(`window.__pcamCam.rec.count === 0 && window.__pcamCam.rec.used === 0`, 8000, 'cam storage cleared');
-  const cleared = await viewer.eval(`({ items: window.__pcamViewer.recItems.length, meta: document.getElementById('recMeta').textContent })`);
-  const camCleared = await cam.eval(`({ count: window.__pcamCam.rec.count, used: window.__pcamCam.rec.used })`);
-  check('clear recordings frees storage', cleared.items === 0 && camCleared.count === 0 && camCleared.used === 0, JSON.stringify(cleared) + ' ' + JSON.stringify(camCleared));
+  await viewer.waitFor(`window.__pcamViewer.recItems.length === 0`, 10000, 'viewer rec list empty after clear-while-recording');
+  await cam.waitFor(`window.__pcamCam.rec.count === 0 && window.__pcamCam.rec.used === 0`, 8000, 'cam storage cleared while recording');
+  await cam.waitFor(`!!(window.__pcamCam.rec.recorder && window.__pcamCam.rec.recorder.state === 'recording')`, 8000, 'recording restarted after clear');
+  const savedAfterClear = await cam.eval(`window.__pcamCam.rec.totalSaved`);
+  await cam.waitFor(`window.__pcamCam.rec.totalSaved > ${savedAfterClear} && window.__pcamCam.rec.count >= 1`, 12000, 'new segment saved after clear');
+  const afterClear = await cam.eval(`(async () => { const R = window.__pcamCam.rec; const names = []; for await (const e of R.dir.values()) if (/^rec-/.test(e.name)) names.push(e.name); return { names: names.sort(), count: R.count, used: R.used, cap: R.capBytes, active: !!(R.recorder && R.recorder.state === 'recording') }; })()`);
+  const oldResurrected = beforeClear.names.filter((n) => afterClear.names.includes(n));
+  check('clear while recording drops old segments & keeps recording', beforeClear.active && beforeClear.names.length >= 1 && afterClear.names.length >= 1 && oldResurrected.length === 0 && afterClear.active && afterClear.used <= afterClear.cap, JSON.stringify(beforeClear) + ' -> ' + JSON.stringify(afterClear));
+
+  // 9. 观看端下载态：DataConnection 断开时清掉 S.dl，避免重连后永久卡在「正在下载另一个录像」
+  await viewer.eval(`(() => { window.__pcamViewer.dl = { name: 'fake.webm', size: 100, mime: 'video/webm', chunks: [], received: 0 }; try { window.__pcamViewer.dataConn.close(); } catch (e) {} return true; })()`);
+  await viewer.waitFor(`window.__pcamViewer.dl === null`, 6000, 'viewer stale download state cleared on data conn close');
+  check('viewer download state resets on data conn close', true);
 
   const errs = [...cam.errors().map((s) => '[cam] ' + s), ...viewer.errors().map((s) => '[viewer] ' + s)];
   check('no page errors', errs.length === 0, errs.slice(0, 6).join(' | '));

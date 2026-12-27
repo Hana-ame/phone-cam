@@ -90,6 +90,8 @@
       totalSaved: 0,
       totalDeleted: 0,
       lastSize: 0,
+      opQueue: Promise.resolve(), // 串行化录像写/删/清空，避免 clear 与分段落盘竞态
+      clearEpoch: 0,               // 每次清空递增；旧分段发现 epoch 变了就丢弃
     },
   };
 
@@ -389,6 +391,35 @@
     el.className = 'pill ' + (active ? 'rec' : 'ghost');
   }
 
+  // 所有修改 OPFS 录像目录的操作都进这条串行队列
+  function enqueueRecOp(fn) {
+    const R = S.rec;
+    const next = R.opQueue.then(fn, fn);
+    R.opQueue = next.catch(() => {});
+    return next;
+  }
+
+  // 清理不属于 rec-*.webm/mp4 命名的残留（如 createWritable 失败留下的 .crswap）
+  async function cleanupStaleRecordings() {
+    const R = S.rec;
+    if (!R.dir) return 0;
+    let removed = 0;
+    try {
+      for await (const entry of R.dir.values()) {
+        if (P.REC_NAME_RE.test(entry.name)) continue;
+        try {
+          if (entry.kind === 'directory') await R.dir.removeEntry(entry.name, { recursive: true });
+          else await R.dir.removeEntry(entry.name);
+          removed += 1;
+          log('清理录像残留文件: ' + entry.name);
+        } catch (e) { /* 忽略单个失败 */ }
+      }
+    } catch (e) {
+      log('扫描录像残留失败: ' + (e && e.message || e));
+    }
+    return removed;
+  }
+
   async function listRecFiles() {
     const R = S.rec;
     const items = [];
@@ -465,28 +496,47 @@
   async function saveSegment(name, blob) {
     const R = S.rec;
     if (!R.dir) return;
+    // 单段本身就超过上限：直接丢弃，不能为了存它把历史录像全删光
+    if (blob.size > R.capBytes) {
+      log('录像分段超过上限，丢弃本段 ' + name + '（' + P.fmtBytes(blob.size) + ' > ' + P.fmtBytes(R.capBytes) + '）');
+      return;
+    }
     // 先腾空间再写：以前是先写后删，浏览器存储配额满时写入失败、轮转永远跑不到
     await rotateStorage(blob.size, name);
     let lastErr = null;
     for (let attempt = 1; attempt <= 3; attempt++) {
+      let w = null;
       try {
         const fh = await R.dir.getFileHandle(name, { create: true });
-        const w = await fh.createWritable();
+        w = await fh.createWritable();
         await w.write(blob);
         await w.close();
+        w = null;
         lastErr = null;
         break;
       } catch (e) {
         lastErr = e;
+        if (w) {
+          try { if (typeof w.abort === 'function') await w.abort(); } catch (abortErr) {}
+          w = null;
+        }
+        try { await R.dir.removeEntry(name); } catch (removeErr) {}
         const quota = e && (e.name === 'QuotaExceededError' || e.code === 22 || /quota/i.test(e.message || ''));
         log('写入录像失败(' + attempt + '/3): ' + (e && e.message || e));
         if (!quota || attempt >= 3) break;
-        const freed = await deleteOldestRecording(name);
+        // 配额错误：循环删最旧录像，直到累计释放够本段大小或没得删
+        let freed = 0;
+        while (freed < blob.size) {
+          const size = await deleteOldestRecording(name);
+          if (!size) break;
+          freed += size;
+        }
         if (!freed) break;
       }
     }
     if (lastErr) {
       try { await R.dir.removeEntry(name); } catch (e) {}
+      await cleanupStaleRecordings();
       throw lastErr;
     }
     R.totalSaved += 1;
@@ -562,12 +612,19 @@
     const chunks = R.chunks;
     R.chunks = [];
     const name = R.currentName;
+    const epoch = R.clearEpoch;
     if (chunks.length) {
       const type = R.mime.split(';')[0] || 'video/webm';
       const blob = new Blob(chunks, { type: type });
       if (blob.size > 256) {
         try {
-          await saveSegment(name, blob);
+          await enqueueRecOp(async () => {
+            if (epoch !== R.clearEpoch) {
+              log('录像分段因清空被丢弃: ' + name);
+              return;
+            }
+            await saveSegment(name, blob);
+          });
         } catch (e) {
           log('保存录像失败: ' + (e && e.message || e));
         }
@@ -618,19 +675,34 @@
       R.dir = await root.getDirectoryHandle('recordings', { create: true });
       R.ext = R.mime.indexOf('mp4') >= 0 ? 'mp4' : 'webm';
       R.supported = true;
-      await refreshRecStats();
-      // 启动时先按上限清一次（比如上次改小了上限 / 上次写入失败留下超量旧文件）
-      if (R.used > R.capBytes) {
-        await rotateStorage(0);
-        await refreshRecStats();
-      }
-      try {
-        if (navigator.storage && navigator.storage.estimate) {
-          const est = await navigator.storage.estimate();
-          log('站点存储: 已用 ' + P.fmtBytes(est.usage || 0) + ' / 配额 ' + P.fmtBytes(est.quota || 0) +
-            '（录像 ' + P.fmtBytes(R.used) + '）');
+      await enqueueRecOp(async () => {
+        await cleanupStaleRecordings();
+        // 按浏览器实际配额收紧上限（留 30% 给页面/缓存），避免写满后被浏览器直接拒绝
+        try {
+          if (navigator.storage && navigator.storage.estimate) {
+            const est = await navigator.storage.estimate();
+            const quota = Number(est.quota) || 0;
+            if (quota > 0) {
+              const quotaCap = Math.floor(quota * 0.7);
+              if (quotaCap > 0 && quotaCap < R.capBytes) {
+                log('录像上限按浏览器配额收紧: ' + P.fmtBytes(R.capBytes) + ' → ' + P.fmtBytes(quotaCap) +
+                  '（配额 ' + P.fmtBytes(quota) + '）');
+                R.capBytes = quotaCap;
+              }
+            }
+            await refreshRecStats();
+            log('站点存储: 已用 ' + P.fmtBytes(est.usage || 0) + ' / 配额 ' + P.fmtBytes(quota) +
+              '（录像 ' + P.fmtBytes(R.used) + ' / 上限 ' + P.fmtBytes(R.capBytes) + '）');
+          } else {
+            await refreshRecStats();
+          }
+        } catch (e) { await refreshRecStats(); }
+        // 启动时先按上限清一次（比如上次改小了上限 / 上次写入失败留下超量旧文件）
+        if (R.used > R.capBytes) {
+          await rotateStorage(0);
+          await refreshRecStats();
         }
-      } catch (e) {}
+      });
       const rq = QUALITY[S.quality] || QUALITY['720'];
       log('本地录像就绪: ' + R.mime + ' · 分段 ' + (R.segMs / 1000) + 's · 上限 ' +
         P.fmtBytes(R.capBytes) + ' · 录像码率 ' + Math.round((rq.recBitrate || 0) / 1000) + ' kbps · 已有 ' + R.count + ' 段 ' + P.fmtBytes(R.used));
@@ -763,22 +835,28 @@
     const R = S.rec;
     if (!R.dir) throw new Error('本机录像不可用');
     if (!P.REC_NAME_RE.test(name)) throw new Error('非法文件名');
-    const fh = await R.dir.getFileHandle(name);
-    const file = await fh.getFile();
-    sendJson(conn, { type: 'rec-start', name: name, size: file.size, mime: file.type || '' });
-    const CHUNK = 48 * 1024;
-    const dc = conn.dataChannel;
-    let off = 0;
-    while (off < file.size) {
-      if (!conn.open) throw new Error('连接已断开');
-      if (dc && dc.bufferedAmount > 2 * 1024 * 1024) {
-        await waitForDrain(dc, 1024 * 1024, 3000);
+    if (conn._sendingRec) throw new Error('这条连接正在发送另一个录像，请稍等');
+    conn._sendingRec = true;
+    try {
+      const fh = await R.dir.getFileHandle(name);
+      const file = await fh.getFile();
+      sendJson(conn, { type: 'rec-start', name: name, size: file.size, mime: file.type || '' });
+      const CHUNK = 48 * 1024;
+      const dc = conn.dataChannel;
+      let off = 0;
+      while (off < file.size) {
+        if (!conn.open) throw new Error('连接已断开');
+        if (dc && dc.bufferedAmount > 2 * 1024 * 1024) {
+          await waitForDrain(dc, 1024 * 1024, 3000);
+        }
+        const buf = await file.slice(off, off + CHUNK).arrayBuffer();
+        off += buf.byteLength;
+        conn.send(buf);
       }
-      const buf = await file.slice(off, off + CHUNK).arrayBuffer();
-      off += buf.byteLength;
-      conn.send(buf);
+      sendJson(conn, { type: 'rec-end', name: name, size: file.size });
+    } finally {
+      conn._sendingRec = false;
     }
-    sendJson(conn, { type: 'rec-end', name: name, size: file.size });
   }
 
   async function sendRecList(conn) {
@@ -836,32 +914,57 @@
       const action = String(msg.action || '');
       try {
         if (action === 'list') {
-          await sendRecList(conn);
+          await enqueueRecOp(() => sendRecList(conn));
         } else if (action === 'get') {
           await sendRecording(conn, String(msg.name || ''));
         } else if (action === 'delete') {
           const name = String(msg.name || '');
           if (!P.REC_NAME_RE.test(name)) throw new Error('非法文件名');
-          if (!S.rec.dir) throw new Error('本机录像不可用');
-          await S.rec.dir.removeEntry(name);
-          await sendRecList(conn);
+          await enqueueRecOp(async () => {
+            const R = S.rec;
+            if (!R.dir) throw new Error('本机录像不可用');
+            await R.dir.removeEntry(name);
+            R.totalDeleted += 1;
+            await refreshRecStats();
+            for (const c of S.dataConns) {
+              sendJson(c, { type: 'rec-updated', used: R.used, cap: R.capBytes, count: R.count });
+            }
+            await sendRecList(conn);
+          });
         } else if (action === 'clear') {
-          if (!S.rec.dir) throw new Error('本机录像不可用');
-          const items = await listRecFiles();
-          let removed = 0;
-          for (const it of items) {
+          const R = S.rec;
+          if (!R.dir) throw new Error('本机录像不可用');
+          // 立即作废正在录的这一段，并递增 epoch：已经停下、正在排队落盘的旧分段也会被丢弃
+          R.clearEpoch += 1;
+          clearTimeout(R.segTimer);
+          R.segTimer = 0;
+          const cur = R.recorder;
+          R.recorder = null;
+          R.chunks = [];
+          R.currentName = '';
+          if (cur) {
+            try { if (cur.state !== 'inactive') cur.stop(); } catch (e) {}
+          }
+          await enqueueRecOp(async () => {
+            let removed = 0;
             try {
-              await S.rec.dir.removeEntry(it.name);
-              removed += 1;
-              S.rec.totalDeleted += 1;
-            } catch (e) { /* 可能刚被轮转删掉 */ }
-          }
-          await refreshRecStats();
-          log('已清空本机录像: 删除 ' + removed + ' 段，当前 ' + S.rec.count + ' 段 ' + P.fmtBytes(S.rec.used));
-          for (const c of S.dataConns) {
-            sendJson(c, { type: 'rec-updated', used: S.rec.used, cap: S.rec.capBytes, count: S.rec.count });
-          }
-          await sendRecList(conn);
+              for await (const entry of R.dir.values()) {
+                try {
+                  if (entry.kind === 'directory') await R.dir.removeEntry(entry.name, { recursive: true });
+                  else await R.dir.removeEntry(entry.name);
+                  removed += 1;
+                  if (P.REC_NAME_RE.test(entry.name)) R.totalDeleted += 1;
+                } catch (e) { /* 可能刚被轮转删掉 */ }
+              }
+            } catch (e) { log('清空录像扫描失败: ' + (e && e.message || e)); }
+            await refreshRecStats();
+            log('已清空本机录像: 删除 ' + removed + ' 项，当前 ' + R.count + ' 段 ' + P.fmtBytes(R.used));
+            for (const c of S.dataConns) {
+              sendJson(c, { type: 'rec-updated', used: R.used, cap: R.capBytes, count: R.count });
+            }
+            await sendRecList(conn);
+          });
+          if (S.running && R.enabled && R.supported) startSegment();
         } else {
           throw new Error('未知录像操作');
         }
@@ -1120,8 +1223,10 @@
       switchCamera().catch((e) => toast(e.message || String(e)));
     });
     $('restartBtn').addEventListener('click', () => {
-      // 整页重载最干净；房间码在 localStorage 里，autostart=1 自动重新开启
-      location.href = location.pathname + '?autostart=1';
+      // 整页重载最干净；保留 room/seg/capmb/q/facing 等参数，只加 autostart=1
+      const next = new URLSearchParams(location.search);
+      next.set('autostart', '1');
+      location.href = location.pathname + '?' + next.toString();
     });
 
     document.addEventListener('visibilitychange', () => {

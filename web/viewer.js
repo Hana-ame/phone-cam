@@ -276,8 +276,16 @@
       requestRecList(true);
     });
     conn.on('data', onDataFromPhone);
-    conn.on('close', () => { if (S.dataConn === conn) S.dataConn = null; });
-    conn.on('error', () => { if (S.dataConn === conn) S.dataConn = null; });
+    const dropConn = () => {
+      if (S.dataConn === conn) S.dataConn = null;
+      if (S.dl) {
+        S.dl = null;
+        renderRecMeta();
+        toast('连接断开，录像下载已取消');
+      }
+    };
+    conn.on('close', dropConn);
+    conn.on('error', dropConn);
   }
 
   function dropCall() {
@@ -649,6 +657,7 @@
             S.lastFrames = -1;
             S.connected = false;
             dropCall();
+            clearInterval(S.statsTimer); S.statsTimer = 0;
             setStatus('画面停滞，重连中…', 'warn');
             return;
           }

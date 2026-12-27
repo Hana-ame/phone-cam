@@ -44,7 +44,9 @@
   }
 
   function viewerLink(room) {
-    const u = new URL('index.html', location.href);
+    // APK 内置页面走本地虚拟源，观看端链接仍指向公开 GitHub Pages 观看端
+    const localAssetOrigin = location.hostname === 'appassets.androidplatform.net';
+    const u = new URL(localAssetOrigin ? 'https://hana-ame.github.io/phone-cam/index.html' : new URL('index.html', location.href).href);
     u.search = '?room=' + encodeURIComponent(room);
     return u.href;
   }
@@ -97,8 +99,9 @@
     randomRoom, normalizeRoom, peerIdFor, viewerLink, peerConfig, copyText, fmtBytes, fmtRecName,
   };
 
-  // PWA：缓存页面外壳（仅在 https 或 localhost 生效）
-  if ('serviceWorker' in navigator && window.isSecureContext) {
+  // PWA：缓存页面外壳（仅在 https 或 localhost 生效；APK 本地内置资源由 APK 自己更新，不注册 SW）
+  if ('serviceWorker' in navigator && window.isSecureContext &&
+      location.hostname !== 'appassets.androidplatform.net') {
     window.addEventListener('load', () => {
       navigator.serviceWorker.register('sw.js').catch(() => {});
     });

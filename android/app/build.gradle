@@ -4,6 +4,26 @@ plugins {
 
 def signingEnv = System.getenv()
 
+def envVersionName = signingEnv.ANDROID_VERSION_NAME ?: '0.2.3'
+envVersionName = envVersionName.trim().replaceFirst(/^v/, '')
+def parseVersionPart = { String s ->
+    def m = java.util.regex.Pattern.compile('^(\\d+)').matcher(s ?: '0')
+    return m.find() ? Integer.parseInt(m.group(1)) : 0
+}
+def verParts = envVersionName.split('\\.')
+def computedVersionCode = parseVersionPart(verParts.length > 0 ? verParts[0] : '0') * 1000000 +
+        parseVersionPart(verParts.length > 1 ? verParts[1] : '0') * 10000 +
+        parseVersionPart(verParts.length > 2 ? verParts[2] : '0') * 100
+if (computedVersionCode <= 0) computedVersionCode = 1
+def appVersionCode = signingEnv.ANDROID_VERSION_CODE ? Integer.parseInt(signingEnv.ANDROID_VERSION_CODE) : computedVersionCode
+def appVersionName = envVersionName
+
+def releaseRequested = gradle.startParameter.taskNames.any { it.toLowerCase().contains('release') }
+def hasSigning = signingEnv.KEYSTORE_PATH && signingEnv.KEYSTORE_PASSWORD && signingEnv.KEY_ALIAS && signingEnv.KEY_PASSWORD
+if (releaseRequested && !hasSigning) {
+    throw new GradleException('Release build requires signing env: KEYSTORE_PATH, KEYSTORE_PASSWORD, KEY_ALIAS, KEY_PASSWORD')
+}
+
 android {
     namespace 'com.hanaame.phonecam'
     compileSdk 34
@@ -12,13 +32,20 @@ android {
         applicationId 'com.hanaame.phonecam'
         minSdk 26
         targetSdk 34
-        versionCode 4
-        versionName '0.2.2'
+        versionCode appVersionCode
+        versionName appVersionName
+    }
+
+    sourceSets {
+        main {
+            // 把仓库 web/ 直接打进 APK assets 根目录，MainActivity 从本地虚拟源加载，不依赖外部网页
+            assets.srcDirs = ['src/main/assets', '../../web']
+        }
     }
 
     signingConfigs {
         release {
-            if (signingEnv.KEYSTORE_PATH && signingEnv.KEYSTORE_PASSWORD && signingEnv.KEY_ALIAS && signingEnv.KEY_PASSWORD) {
+            if (hasSigning) {
                 storeFile file(signingEnv.KEYSTORE_PATH)
                 storePassword signingEnv.KEYSTORE_PASSWORD
                 keyAlias signingEnv.KEY_ALIAS

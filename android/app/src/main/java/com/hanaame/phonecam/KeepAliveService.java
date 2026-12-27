@@ -22,6 +22,9 @@ public class KeepAliveService extends Service {
     private static final int NOTIF_ID = 1001;
     private static final String ACTION_STOP = "com.hanaame.phonecam.STOP";
 
+    // MainActivity 用来判断服务是否真的在跑（通知栏停止后不会卡在 serviceStarted=true）
+    static volatile boolean running = false;
+
     private PowerManager.WakeLock wakeLock;
     private WifiManager.WifiLock wifiLock;
 
@@ -34,6 +37,9 @@ public class KeepAliveService extends Service {
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
         if (intent != null && ACTION_STOP.equals(intent.getAction())) {
+            running = false;
+            MainActivity.finishFromService();
+            try { stopForeground(STOP_FOREGROUND_REMOVE); } catch (Exception ignored) {}
             stopSelf();
             return START_NOT_STICKY;
         }
@@ -65,7 +71,9 @@ public class KeepAliveService extends Service {
             } else {
                 startForeground(NOTIF_ID, notification);
             }
+            running = true;
         } catch (Exception e) {
+            running = false;
             stopSelf();
             return START_NOT_STICKY;
         }
@@ -81,7 +89,11 @@ public class KeepAliveService extends Service {
         if (wifiLock == null) {
             WifiManager wm = (WifiManager) getApplicationContext().getSystemService(Context.WIFI_SERVICE);
             if (wm != null) {
-                wifiLock = wm.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "phonecam:wifi");
+                // API 29+ 用低延迟模式；WIFI_MODE_FULL_HIGH_PERF 在 API 29 起已废弃
+                int mode = Build.VERSION.SDK_INT >= 29
+                        ? WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                        : WifiManager.WIFI_MODE_FULL_HIGH_PERF;
+                wifiLock = wm.createWifiLock(mode, "phonecam:wifi");
                 wifiLock.setReferenceCounted(false);
                 wifiLock.acquire();
             }
@@ -102,6 +114,7 @@ public class KeepAliveService extends Service {
 
     @Override
     public void onDestroy() {
+        running = false;
         try {
             if (wakeLock != null && wakeLock.isHeld()) wakeLock.release();
         } catch (Exception ignored) {}
