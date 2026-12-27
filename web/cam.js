@@ -1,0 +1,968 @@
+/* 手机摄像头 · 摄像头端（手机浏览器常驻推流）
+ *
+ * 设计：
+ *  - 手机端固定 peer id = pcam-<房间码>，注册到 PeerJS 公开 broker（0.peerjs.com）
+ *  - 观看端用 PeerJS MediaConnection 呼叫手机（offer 里带麦克风轨 + 占位视频轨）
+ *  - 手机端 call.answer(摄像头流) 送回 视频 + 手机麦克风 → 同一条连接双向语音
+ *  - 观看端的麦克风轨默认 enabled=false，「按住说话」才打开
+ *  - 外加一条 DataConnection 下指令（切换镜头 / 手电筒 / 改画质）
+ *  - 断线 / 摄像头轨结束 / 切后台回来：心跳自检并自动重建
+ */
+(function () {
+  'use strict';
+  const P = window.PCAM;
+  const $ = (id) => document.getElementById(id);
+  const LS_KEY = 'pcam.room.v1';
+
+  const QUALITY = {
+    '720': { w: 1280, h: 720, fps: 15, label: '720p' },
+    '480': { w: 854, h: 480, fps: 15, label: '480p' },
+    '360': { w: 640, h: 360, fps: 12, label: '360p' },
+  };
+
+  // 本地滚动录像用的编码候选（Chrome/Edge Android 首选 webm vp8+opus）
+  const REC_MIMES = [
+    'video/webm;codecs=vp8,opus',
+    'video/webm;codecs=vp9,opus',
+    'video/webm;codecs=h264,opus',
+    'video/webm',
+    'video/mp4',
+  ];
+
+  function pickRecMime() {
+    if (typeof MediaRecorder === 'undefined' || typeof MediaRecorder.isTypeSupported !== 'function') return '';
+    for (let i = 0; i < REC_MIMES.length; i++) {
+      try { if (MediaRecorder.isTypeSupported(REC_MIMES[i])) return REC_MIMES[i]; } catch (e) {}
+    }
+    return '';
+  }
+
+  function recName(ts, ext) {
+    const d = new Date(ts);
+    const p = (n, l) => String(n).padStart(l || 2, '0');
+    return 'rec-' + d.getFullYear() + p(d.getMonth() + 1) + p(d.getDate()) + '-' +
+      p(d.getHours()) + p(d.getMinutes()) + p(d.getSeconds()) + '-' + p(d.getMilliseconds(), 3) + '.' + ext;
+  }
+
+  const S = {
+    room: '',
+    running: false,
+    starting: false,
+    peer: null,
+    stream: null,
+    audioTrack: null,
+    facing: 'environment',
+    quality: '720',
+    wantMic: true,
+    wakeLock: null,
+    calls: new Map(),      // connectionId -> { id, call, viewer, audioEl, monitor }
+    dataConns: new Set(),
+    rebuildTimer: 0,
+    hbTimer: 0,
+    regState: 'idle',      // idle | connecting | online | reconnecting
+    createdAt: 0,
+    onlineAt: 0,
+    audioCtx: null,
+    switching: false,
+    restartingVideo: false,
+    lastLogs: [],
+    // 本地滚动录像状态（OPFS /recordings 下分段 webm，超过 capBytes 自动删最旧）
+    rec: {
+      enabled: true,
+      supported: false,
+      dir: null,
+      capBytes: 2048 * 1024 * 1024,
+      segMs: 60000,
+      mime: '',
+      ext: 'webm',
+      recorder: null,
+      chunks: [],
+      segStart: 0,
+      segTimer: 0,
+      currentName: '',
+      used: 0,
+      count: 0,
+      totalSaved: 0,
+      totalDeleted: 0,
+      lastSize: 0,
+    },
+  };
+
+  // ---------------- 日志 / UI ----------------
+  function log() {
+    const args = Array.prototype.slice.call(arguments);
+    const line = new Date().toLocaleTimeString('zh-CN', { hour12: false }) + ' ' +
+      args.map((a) => (a && a.stack) ? a.stack : String(a)).join(' ');
+    S.lastLogs.push(line);
+    if (S.lastLogs.length > 120) S.lastLogs.shift();
+    const el = $('camLog');
+    if (el) el.textContent = S.lastLogs.join('\n');
+    try { console.log('[cam]', ...args); } catch (e) {}
+  }
+
+  let toastTimer = 0;
+  function toast(text) {
+    const el = $('toast');
+    if (!el) return;
+    el.textContent = text;
+    el.hidden = false;
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => { el.hidden = true; }, 2200);
+  }
+
+  function setRegState(state) {
+    S.regState = state;
+    renderStatus();
+  }
+
+  function renderStatus() {
+    const el = $('camStatus');
+    if (!el) return;
+    const n = S.calls.size;
+    let text = '未开启';
+    let cls = 'pill';
+    if (S.running) {
+      if (S.regState === 'online') {
+        text = n > 0 ? '在线 · ' + n + ' 人观看' : '在线 · 等待连接';
+        cls = 'pill ok';
+      } else if (S.regState === 'connecting') {
+        text = '连接信令中…';
+        cls = 'pill warn';
+      } else if (S.regState === 'reconnecting') {
+        text = '信令断开，重连中…';
+        cls = 'pill warn';
+      } else {
+        text = '未连接';
+        cls = 'pill bad';
+      }
+    }
+    el.textContent = text;
+    el.className = cls;
+  }
+
+  function renderRoom() {
+    const a = $('roomCode'); if (a) a.textContent = S.room;
+    const b = $('liveRoom'); if (b) b.textContent = S.room;
+  }
+
+  // ---------------- 屏幕常亮 / 音频解锁 ----------------
+  async function acquireWakeLock() {
+    try {
+      if (!('wakeLock' in navigator)) return;
+      if (S.wakeLock && !S.wakeLock.released) return;
+      S.wakeLock = await navigator.wakeLock.request('screen');
+      S.wakeLock.addEventListener('release', () => {
+        S.wakeLock = null;
+        const b = $('wakeBadge'); if (b) b.hidden = true;
+      });
+      const b = $('wakeBadge'); if (b) b.hidden = false;
+    } catch (e) {
+      log('wakeLock 请求失败: ' + (e && e.name || e));
+    }
+  }
+
+  function ensureAudioCtx() {
+    if (!S.audioCtx) {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC) return null;
+      try { S.audioCtx = new AC(); } catch (e) { return null; }
+    }
+    if (S.audioCtx.state === 'suspended') S.audioCtx.resume().catch(() => {});
+    return S.audioCtx;
+  }
+
+  // ---------------- 媒体 ----------------
+  function videoConstraints(facing, q) {
+    return {
+      facingMode: { ideal: facing },
+      width: { ideal: q.w },
+      height: { ideal: q.h },
+      frameRate: { ideal: q.fps, max: 30 },
+    };
+  }
+
+  function stopStream() {
+    if (!S.stream) return;
+    S.stream.getTracks().forEach((t) => {
+      try { t.onended = null; t.stop(); } catch (e) {}
+    });
+    S.stream = null;
+    S.audioTrack = null;
+  }
+
+  async function startMedia() {
+    const q = QUALITY[S.quality];
+    const st = await navigator.mediaDevices.getUserMedia({ video: videoConstraints(S.facing, q), audio: false });
+    const vt = st.getVideoTracks()[0];
+    vt.onended = onVideoEnded;
+    S.stream = new MediaStream([vt]);
+    S.audioTrack = null;
+    if (S.wantMic) {
+      try {
+        const ast = await navigator.mediaDevices.getUserMedia({
+          audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+        });
+        const at = ast.getAudioTracks()[0];
+        if (at) {
+          S.audioTrack = at;
+          S.stream.addTrack(at);
+          at.onended = () => log('麦克风轨结束');
+        }
+      } catch (e) {
+        log('麦克风不可用/未授权，只传视频: ' + (e && e.name || e));
+      }
+    }
+    const pv = $('preview');
+    pv.srcObject = S.stream;
+    try { await pv.play(); } catch (e) {}
+  }
+
+  // 把新的视频轨换进 S.stream，并替换所有进行中通话的 sender
+  async function applyVideoTrack(newTrack) {
+    stopSegment(); // 换轨前先收尾当前录像分段；onstop 里会用新轨续录
+    const old = S.stream ? S.stream.getVideoTracks()[0] : null;
+    newTrack.onended = onVideoEnded;
+    if (!S.stream) S.stream = new MediaStream();
+    if (old && old !== newTrack) S.stream.removeTrack(old);
+    S.stream.addTrack(newTrack);
+    if (old && old !== newTrack) {
+      try { old.onended = null; old.stop(); } catch (e) {}
+    }
+    for (const entry of S.calls.values()) {
+      const pc = entry.call && entry.call.peerConnection;
+      if (!pc) continue;
+      for (const sender of pc.getSenders()) {
+        if (sender.track && sender.track.kind === 'video') {
+          try { await sender.replaceTrack(newTrack); } catch (err) { log('replaceTrack 失败: ' + (err && err.message)); }
+        }
+      }
+    }
+    const pv = $('preview');
+    if (pv) {
+      if (pv.srcObject !== S.stream) pv.srcObject = S.stream;
+      try { await pv.play(); } catch (e) {}
+    }
+  }
+
+  async function switchCamera() {
+    if (!S.running) throw new Error('还没开启摄像头');
+    if (S.switching) throw new Error('正在切换中');
+    S.switching = true;
+    try {
+      const next = S.facing === 'environment' ? 'user' : 'environment';
+      const q = QUALITY[S.quality];
+      const st = await navigator.mediaDevices.getUserMedia({ video: videoConstraints(next, q), audio: false });
+      const nt = st.getVideoTracks()[0];
+      await applyVideoTrack(nt);
+      S.facing = next;
+      const sel = $('facingSel'); if (sel) sel.value = next;
+      log('已切换镜头: ' + next);
+    } finally {
+      S.switching = false;
+    }
+  }
+
+  function onVideoEnded() {
+    if (!S.running) return;
+    log('视频轨结束，准备重启摄像头');
+    restartVideo();
+  }
+
+  async function restartVideo() {
+    if (!S.running || S.restartingVideo) return;
+    S.restartingVideo = true;
+    try {
+      const q = QUALITY[S.quality];
+      const st = await navigator.mediaDevices.getUserMedia({ video: videoConstraints(S.facing, q), audio: false });
+      await applyVideoTrack(st.getVideoTracks()[0]);
+      log('摄像头已重启');
+      S.restartingVideo = false;
+    } catch (e) {
+      log('重启摄像头失败(' + (e && e.name || e) + ')，3 秒后再试');
+      setTimeout(() => { S.restartingVideo = false; restartVideo(); }, 3000);
+    }
+  }
+
+  async function setTorch(on) {
+    const vt = S.stream && S.stream.getVideoTracks()[0];
+    if (!vt) throw new Error('没有视频轨');
+    const caps = vt.getCapabilities ? vt.getCapabilities() : {};
+    if (!caps || !caps.torch) throw new Error('此摄像头不支持手电筒');
+    await vt.applyConstraints({ advanced: [{ torch: !!on }] });
+    return true;
+  }
+
+  async function setQuality(value) {
+    const q = QUALITY[value];
+    if (!q) throw new Error('无效画质: ' + value);
+    const vt = S.stream && S.stream.getVideoTracks()[0];
+    if (!vt) throw new Error('没有视频轨');
+    await vt.applyConstraints({ width: { ideal: q.w }, height: { ideal: q.h }, frameRate: { ideal: q.fps } });
+    S.quality = value;
+    const sel = $('qualitySel'); if (sel) sel.value = value;
+    log('画质切换: ' + q.label);
+  }
+
+  // ---------------- 本地录像：分段写 OPFS + storage 轮转（超上限删最旧） ----------------
+  function updateRecBadge() {
+    const el = $('recBadge');
+    if (!el) return;
+    const R = S.rec;
+    el.hidden = false;
+    if (!R.enabled) {
+      el.textContent = '录像已关闭';
+      el.className = 'pill ghost';
+      return;
+    }
+    if (!R.supported) {
+      el.textContent = '本机录像不可用';
+      el.className = 'pill warn';
+      return;
+    }
+    const active = !!(R.recorder && R.recorder.state === 'recording');
+    el.textContent = (active ? '● 录像中 · ' : '录像暂停 · ') +
+      R.count + ' 段 · ' + P.fmtBytes(R.used) + ' / ' + P.fmtBytes(R.capBytes);
+    el.className = 'pill ' + (active ? 'rec' : 'ghost');
+  }
+
+  async function listRecFiles() {
+    const R = S.rec;
+    const items = [];
+    if (!R.dir) return items;
+    try {
+      for await (const entry of R.dir.values()) {
+        if (!entry || entry.kind !== 'file' || !P.REC_NAME_RE.test(entry.name)) continue;
+        try {
+          const f = await entry.getFile();
+          items.push({ name: entry.name, size: f.size, mtime: f.lastModified });
+        } catch (e) { /* 文件可能刚被轮转删掉 */ }
+      }
+    } catch (e) {
+      log('枚举录像失败: ' + (e && e.message || e));
+    }
+    items.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+    return items;
+  }
+
+  async function refreshRecStats() {
+    const items = await listRecFiles();
+    const R = S.rec;
+    R.used = items.reduce((s, x) => s + x.size, 0);
+    R.count = items.length;
+    updateRecBadge();
+    return items;
+  }
+
+  async function rotateStorage() {
+    const R = S.rec;
+    if (!R.dir) return;
+    const items = await listRecFiles();
+    let total = items.reduce((s, x) => s + x.size, 0);
+    let changed = false;
+    for (let i = 0; i < items.length && total > R.capBytes; i++) {
+      try {
+        await R.dir.removeEntry(items[i].name);
+        total -= items[i].size;
+        R.totalDeleted += 1;
+        changed = true;
+        log('录像轮转：删除最旧 ' + items[i].name + ' (' + P.fmtBytes(items[i].size) + ')');
+      } catch (e) {
+        log('删除旧录像失败: ' + (e && e.message || e));
+      }
+    }
+    if (changed) {
+      R.used = total;
+      updateRecBadge();
+    }
+  }
+
+  async function saveSegment(name, blob) {
+    const R = S.rec;
+    if (!R.dir) return;
+    const fh = await R.dir.getFileHandle(name, { create: true });
+    const w = await fh.createWritable();
+    await w.write(blob);
+    await w.close();
+    R.totalSaved += 1;
+    R.lastSize = blob.size;
+    await rotateStorage();
+    await refreshRecStats();
+    log('录像已保存 ' + name + ' ' + P.fmtBytes(blob.size));
+    for (const c of S.dataConns) {
+      sendJson(c, { type: 'rec-updated', used: R.used, cap: R.capBytes, count: R.count });
+    }
+  }
+
+  function startSegment() {
+    const R = S.rec;
+    if (!S.running || !R.enabled || !R.supported || !R.dir || !S.stream) return;
+    if (R.recorder) return;
+    const vt = S.stream.getVideoTracks()[0];
+    if (!vt || vt.readyState !== 'live') return;
+    let rec;
+    try {
+      rec = new MediaRecorder(S.stream, {
+        mimeType: R.mime,
+        videoBitsPerSecond: 1200000,
+        audioBitsPerSecond: 64000,
+      });
+    } catch (e) {
+      log('启动录像失败: ' + (e && e.message || e));
+      return;
+    }
+    R.recorder = rec;
+    R.chunks = [];
+    R.segStart = Date.now();
+    R.currentName = recName(R.segStart, R.ext);
+    rec.ondataavailable = (ev) => {
+      if (ev.data && ev.data.size) R.chunks.push(ev.data);
+    };
+    rec.onerror = (ev) => {
+      const err = ev && ev.error;
+      log('MediaRecorder 错误: ' + (err && ((err.name || '') + ' ' + (err.message || '')) || String(err)));
+    };
+    rec.onstop = () => { onSegmentStop(rec); };
+    try {
+      rec.start();
+    } catch (e) {
+      log('录像 start 失败: ' + (e && e.message || e));
+      R.recorder = null;
+      return;
+    }
+    clearTimeout(R.segTimer);
+    R.segTimer = setTimeout(stopSegment, R.segMs);
+    updateRecBadge();
+  }
+
+  function stopSegment() {
+    const R = S.rec;
+    clearTimeout(R.segTimer);
+    R.segTimer = 0;
+    const rec = R.recorder;
+    if (!rec) return;
+    try {
+      if (rec.state !== 'inactive') rec.stop();
+    } catch (e) {
+      log('停止录像分段失败: ' + (e && e.message || e));
+    }
+  }
+
+  async function onSegmentStop(rec) {
+    const R = S.rec;
+    if (R.recorder !== rec) return;
+    R.recorder = null;
+    const chunks = R.chunks;
+    R.chunks = [];
+    const name = R.currentName;
+    if (chunks.length) {
+      const type = R.mime.split(';')[0] || 'video/webm';
+      const blob = new Blob(chunks, { type: type });
+      if (blob.size > 256) {
+        try {
+          await saveSegment(name, blob);
+        } catch (e) {
+          log('保存录像失败: ' + (e && e.message || e));
+        }
+      }
+    }
+    updateRecBadge();
+    if (S.running && R.enabled && R.supported) startSegment();
+  }
+
+  function ensureRecorderAlive() {
+    const R = S.rec;
+    if (!S.running || !R.enabled || !R.supported || !R.dir) return;
+    if (R.recorder) return;
+    const vt = S.stream && S.stream.getVideoTracks()[0];
+    if (!vt || vt.readyState !== 'live') return;
+    startSegment();
+  }
+
+  async function initRecording() {
+    const R = S.rec;
+    R.enabled = !$('recChk') || $('recChk').checked;
+    const capSel = $('capSel');
+    if (capSel && Number(capSel.value) > 0) R.capBytes = Math.round(Number(capSel.value) * 1024 * 1024);
+    const segSel = $('segSel');
+    let segSec = (segSel && Number(segSel.value) > 0) ? Number(segSel.value) : 60;
+    const qs = new URLSearchParams(location.search);
+    const segParam = Number(qs.get('seg'));
+    if (segParam > 0) segSec = segParam;
+    const capMbParam = Number(qs.get('capmb'));
+    if (capMbParam > 0) R.capBytes = Math.round(capMbParam * 1024 * 1024);
+    if (qs.get('rec') === '0') R.enabled = false;
+    R.segMs = Math.max(1000, Math.round(segSec * 1000));
+
+    R.mime = pickRecMime();
+    if (typeof navigator === 'undefined' || !navigator.storage ||
+        typeof navigator.storage.getDirectory !== 'function' || !R.mime) {
+      R.supported = false;
+      log('此浏览器不支持本地录像（需要 MediaRecorder + OPFS，建议 Android Chrome/Edge）');
+      updateRecBadge();
+      return;
+    }
+    try {
+      if (navigator.storage.persist) {
+        const persisted = await navigator.storage.persist();
+        log('持久化存储: ' + (persisted ? '已授予' : '未授予（空间紧张时可能被系统回收）'));
+      }
+      const root = await navigator.storage.getDirectory();
+      R.dir = await root.getDirectoryHandle('recordings', { create: true });
+      R.ext = R.mime.indexOf('mp4') >= 0 ? 'mp4' : 'webm';
+      R.supported = true;
+      await refreshRecStats();
+      log('本地录像就绪: ' + R.mime + ' · 分段 ' + (R.segMs / 1000) + 's · 上限 ' +
+        P.fmtBytes(R.capBytes) + ' · 已有 ' + R.count + ' 段 ' + P.fmtBytes(R.used));
+      updateRecBadge();
+      if (R.enabled) startSegment();
+    } catch (e) {
+      R.supported = false;
+      log('初始化本地录像失败: ' + (e && e.message || e));
+      updateRecBadge();
+    }
+  }
+
+  // ---------------- PeerJS ----------------
+  function destroyPeer() {
+    clearTimeout(S.rebuildTimer);
+    S.rebuildTimer = 0;
+    const p = S.peer;
+    S.peer = null;
+    if (p) { try { p.destroy(); } catch (e) {} }
+    Array.from(S.calls.keys()).forEach((id) => cleanupCall(id));
+    Array.from(S.dataConns).forEach((c) => { try { c.close(); } catch (e) {} });
+    S.dataConns.clear();
+    renderStatus();
+  }
+
+  function createPeer() {
+    if (!S.running) return;
+    destroyPeer();
+    setRegState('connecting');
+    S.createdAt = Date.now();
+    S.onlineAt = 0;
+    const id = P.peerIdFor(S.room);
+    log('注册 PeerJS: ' + id);
+    let peer;
+    try {
+      peer = new window.Peer(id, { config: P.peerConfig(), debug: 1 });
+    } catch (e) {
+      log('创建 Peer 失败: ' + (e && e.message || e));
+      scheduleRebuild(3000);
+      return;
+    }
+    S.peer = peer;
+
+    peer.on('open', (pid) => {
+      if (S.peer !== peer) return;
+      S.onlineAt = Date.now();
+      setRegState('online');
+      log('信令已连上: ' + pid);
+    });
+    peer.on('disconnected', () => {
+      if (S.peer !== peer) return;
+      setRegState('reconnecting');
+      log('信令断开，尝试重连');
+      setTimeout(() => {
+        if (S.peer === peer && !peer.destroyed && peer.disconnected) {
+          try { peer.reconnect(); } catch (e) { scheduleRebuild(1500); }
+        }
+      }, 800);
+    });
+    peer.on('error', (err) => {
+      if (S.peer !== peer) return;
+      const type = (err && err.type) || 'unknown';
+      log('Peer 错误: ' + type + ' ' + (err && err.message || ''));
+      if (type === 'unavailable-id') {
+        // 上一轮连接还占着同一个房间号（云端释放有延迟）——销毁后过会儿重来
+        scheduleRebuild(2500 + Math.floor(Math.random() * 2500));
+      } else if (type === 'network' || type === 'socket-error' || type === 'socket-closed' ||
+                 type === 'server-error' || type === 'webrtc') {
+        scheduleRebuild(3000);
+      }
+      // peer-unavailable（某个观看端不在了）等忽略即可
+    });
+    peer.on('close', () => {
+      if (S.peer === peer) {
+        setRegState('reconnecting');
+        scheduleRebuild(1000);
+      }
+    });
+    peer.on('connection', onDataConn);
+    peer.on('call', onIncomingCall);
+  }
+
+  function scheduleRebuild(ms) {
+    if (!S.running) return;
+    clearTimeout(S.rebuildTimer);
+    S.rebuildTimer = setTimeout(() => {
+      S.rebuildTimer = 0;
+      if (!S.running) return;
+      log('重建 Peer 连接');
+      createPeer();
+    }, ms);
+  }
+
+  // ---------------- 数据通道（观看端报 id / 下指令） ----------------
+  function onDataConn(conn) {
+    log('数据通道接入: ' + conn.peer);
+    S.dataConns.add(conn);
+    conn.on('data', (msg) => onData(conn, msg));
+    conn.on('close', () => { S.dataConns.delete(conn); });
+    conn.on('error', () => { S.dataConns.delete(conn); });
+  }
+
+  function sendJson(conn, obj) {
+    if (!conn || !conn.open) return false;
+    try { conn.send(obj); return true; } catch (e) { log('send 失败: ' + (e && e.message || e)); }
+    return false;
+  }
+
+  function waitForDrain(dc, threshold, timeoutMs) {
+    return new Promise((resolve) => {
+      let finished = false;
+      const done = () => {
+        if (finished) return;
+        finished = true;
+        try { dc.removeEventListener('bufferedamountlow', done); } catch (e) {}
+        clearTimeout(timer);
+        resolve();
+      };
+      const timer = setTimeout(done, timeoutMs);
+      try {
+        dc.bufferedAmountLowThreshold = Math.floor(threshold / 2);
+        dc.addEventListener('bufferedamountlow', done);
+      } catch (e) {}
+      if (!dc || dc.bufferedAmount <= threshold) done();
+    });
+  }
+
+  // 把一段录像按 48KB 分块走 DataConnection 发给观看端（PeerJS 内部会再按 16.3KB 切）
+  async function sendRecording(conn, name) {
+    const R = S.rec;
+    if (!R.dir) throw new Error('本机录像不可用');
+    if (!P.REC_NAME_RE.test(name)) throw new Error('非法文件名');
+    const fh = await R.dir.getFileHandle(name);
+    const file = await fh.getFile();
+    sendJson(conn, { type: 'rec-start', name: name, size: file.size, mime: file.type || '' });
+    const CHUNK = 48 * 1024;
+    const dc = conn.dataChannel;
+    let off = 0;
+    while (off < file.size) {
+      if (!conn.open) throw new Error('连接已断开');
+      if (dc && dc.bufferedAmount > 2 * 1024 * 1024) {
+        await waitForDrain(dc, 1024 * 1024, 3000);
+      }
+      const buf = await file.slice(off, off + CHUNK).arrayBuffer();
+      off += buf.byteLength;
+      conn.send(buf);
+    }
+    sendJson(conn, { type: 'rec-end', name: name, size: file.size });
+  }
+
+  async function sendRecList(conn) {
+    const items = await refreshRecStats();
+    const R = S.rec;
+    sendJson(conn, {
+      type: 'rec-list',
+      items: items.slice().reverse().slice(0, 200), // 最新的在前
+      used: R.used,
+      cap: R.capBytes,
+      count: R.count,
+      supported: R.supported,
+      enabled: R.enabled,
+      active: !!(R.recorder && R.recorder.state === 'recording'),
+    });
+  }
+
+  function snapshot() {
+    const pv = $('preview');
+    return {
+      running: S.running,
+      online: S.regState === 'online',
+      viewers: S.calls.size,
+      facing: S.facing,
+      quality: S.quality,
+      resolution: (pv && pv.videoWidth) ? (pv.videoWidth + 'x' + pv.videoHeight) : '',
+    };
+  }
+
+  async function onData(conn, msg) {
+    if (!msg || typeof msg !== 'object') return;
+    if (msg.type === 'hello') {
+      const vid = String(msg.viewerId || conn.peer || '');
+      if (!vid) return;
+      conn._viewerId = vid;
+      sendJson(conn, { type: 'hello-ack', room: S.room, state: snapshot() });
+      return;
+    }
+    if (msg.type === 'cmd') {
+      const id = msg.id;
+      try {
+        let result;
+        if (msg.cmd === 'switch-camera') { await switchCamera(); result = { ok: true, facing: S.facing }; }
+        else if (msg.cmd === 'torch') { await setTorch(!!msg.on); result = { ok: true, torch: !!msg.on }; }
+        else if (msg.cmd === 'set-quality') { await setQuality(String(msg.value)); result = { ok: true, quality: S.quality }; }
+        else if (msg.cmd === 'get-state') { result = { ok: true, state: snapshot() }; }
+        else { result = { ok: false, error: '未知指令' }; }
+        sendJson(conn, Object.assign({ type: 'result', id: id }, result));
+      } catch (e) {
+        sendJson(conn, { type: 'result', id: id, ok: false, error: (e && e.message) || String(e) });
+      }
+      return;
+    }
+    if (msg.type === 'rec') {
+      const action = String(msg.action || '');
+      try {
+        if (action === 'list') {
+          await sendRecList(conn);
+        } else if (action === 'get') {
+          await sendRecording(conn, String(msg.name || ''));
+        } else if (action === 'delete') {
+          const name = String(msg.name || '');
+          if (!P.REC_NAME_RE.test(name)) throw new Error('非法文件名');
+          if (!S.rec.dir) throw new Error('本机录像不可用');
+          await S.rec.dir.removeEntry(name);
+          await sendRecList(conn);
+        } else {
+          throw new Error('未知录像操作');
+        }
+      } catch (e) {
+        sendJson(conn, { type: 'rec-error', action: action, name: msg.name || '', error: (e && e.message) || String(e) });
+      }
+    }
+  }
+
+  // ---------------- 通话（观看端 → 手机，手机 answer 回摄像头流） ----------------
+  function onIncomingCall(call) {
+    if (!S.running || !S.stream) {
+      try { call.close(); } catch (e) {}
+      return;
+    }
+    const cid = call.connectionId;
+    const entry = { id: cid, call: call, viewer: call.peer, audioEl: null, monitor: null };
+    S.calls.set(cid, entry);
+    call.on('stream', (remote) => {
+      if (!remote) return;
+      if (remote.getAudioTracks().length) attachRemoteAudio(entry, remote);
+    });
+    call.on('close', () => cleanupCall(cid));
+    call.on('error', (err) => {
+      log('通话错误(' + call.peer + '): ' + (err && (err.type || err.message) || err));
+      cleanupCall(cid);
+    });
+    try {
+      call.answer(S.stream);
+      log('接听观看端: ' + call.peer);
+    } catch (e) {
+      log('answer 失败: ' + (e && e.message || e));
+      cleanupCall(cid);
+      return;
+    }
+    renderStatus();
+  }
+
+  function cleanupCall(cid) {
+    const e = S.calls.get(cid);
+    if (!e) return;
+    S.calls.delete(cid);
+    try { e.call.close(); } catch (err) {}
+    if (e.audioEl) {
+      try { e.audioEl.pause(); e.audioEl.srcObject = null; e.audioEl.remove(); } catch (err) {}
+    }
+    if (e.monitor) {
+      try { e.monitor.src.disconnect(); } catch (err) {}
+    }
+    renderStatus();
+  }
+
+  // 观看端传来的声音（喊话）：<audio> 播放；另外挂一个 analyser 只用来点亮“远程正在喊话”
+  function attachRemoteAudio(entry, stream) {
+    if (entry.audioEl) return;
+    const el = document.createElement('audio');
+    el.autoplay = true;
+    el.playsInline = true;
+    el.srcObject = stream;
+    el.style.cssText = 'position:fixed;width:0;height:0;opacity:0;pointer-events:none';
+    document.body.appendChild(el);
+    entry.audioEl = el;
+    el.play().then(() => {
+      log('远程声音播放中');
+    }).catch((err) => {
+      log('远程声音自动播放被拒(' + (err && err.name || err) + ')，等触摸屏幕后重试');
+      el.dataset.needResume = '1';
+    });
+    try {
+      const ac = ensureAudioCtx();
+      if (ac) {
+        const src = ac.createMediaStreamSource(stream);
+        const an = ac.createAnalyser();
+        an.fftSize = 256;
+        src.connect(an);
+        entry.monitor = { src: src, an: an, buf: new Uint8Array(an.fftSize) };
+      }
+    } catch (e) {
+      log('电平监测不可用: ' + (e && e.message || e));
+    }
+  }
+
+  let indicatorTimer = 0;
+  function startIndicatorLoop() {
+    clearInterval(indicatorTimer);
+    indicatorTimer = setInterval(() => {
+      if (!S.running) return;
+      let active = false;
+      for (const e of S.calls.values()) {
+        const m = e.monitor;
+        if (!m) continue;
+        m.an.getByteTimeDomainData(m.buf);
+        for (let i = 0; i < m.buf.length; i++) {
+          if (Math.abs(m.buf[i] - 128) > 8) { active = true; break; }
+        }
+        if (active) break;
+      }
+      const ti = $('talkIndicator');
+      if (ti) ti.hidden = !active;
+    }, 200);
+  }
+
+  // ---------------- 心跳自检 ----------------
+  function startHeartbeat() {
+    clearInterval(S.hbTimer);
+    S.hbTimer = setInterval(tick, 5000);
+  }
+
+  function tick() {
+    if (!S.running) return;
+    if ('wakeLock' in navigator && (!S.wakeLock || S.wakeLock.released)) acquireWakeLock();
+    if (S.audioCtx && S.audioCtx.state === 'suspended') S.audioCtx.resume().catch(() => {});
+
+    const p = S.peer;
+    if (!p || p.destroyed) { scheduleRebuild(1000); return; }
+    if (p.disconnected) {
+      log('心跳: 信令断开，尝试 reconnect()');
+      try { p.reconnect(); } catch (e) { scheduleRebuild(1500); }
+    } else if (!p.open) {
+      const base = S.onlineAt || S.createdAt;
+      if (base && Date.now() - base > 25000) {
+        log('心跳: 信令 25 秒未连上，重建');
+        scheduleRebuild(500);
+      }
+    }
+
+    const vt = S.stream && S.stream.getVideoTracks()[0];
+    if (!vt || vt.readyState === 'ended') restartVideo();
+    ensureRecorderAlive();
+  }
+
+  // ---------------- 启动 / 页面 ----------------
+  async function start() {
+    if (S.running || S.starting) return;
+    S.starting = true;
+    const errEl = $('startErr'); errEl.hidden = true;
+
+    S.facing = $('facingSel').value === 'user' ? 'user' : 'environment';
+    S.quality = QUALITY[$('qualitySel').value] ? $('qualitySel').value : '720';
+    S.wantMic = $('micChk').checked;
+
+    ensureAudioCtx();       // 必须在点击手势里解锁
+    acquireWakeLock();      // 同上
+
+    try {
+      await startMedia();
+    } catch (err) {
+      S.starting = false;
+      const name = (err && err.name) || String(err);
+      let zh = name;
+      if (name === 'NotAllowedError') zh = '没有摄像头权限（NotAllowedError）';
+      else if (name === 'NotFoundError') zh = '找不到摄像头设备（NotFoundError）';
+      else if (name === 'NotReadableError') zh = '摄像头被其他应用占用（NotReadableError）';
+      const msg = '打开摄像头失败：' + zh + (err && err.message ? ' — ' + err.message : '');
+      errEl.textContent = msg;
+      errEl.hidden = false;
+      log(msg);
+      return;
+    }
+
+    S.running = true;
+    S.starting = false;
+    $('setupView').hidden = true;
+    $('liveView').hidden = false;
+    renderRoom();
+    renderStatus();
+    await initRecording();
+    createPeer();
+    startHeartbeat();
+    log('摄像头已开启 · 房间 ' + S.room);
+  }
+
+  async function copyViewerLink(e) {
+    if (e && e.preventDefault) e.preventDefault();
+    const link = P.viewerLink(S.room);
+    const ok = await P.copyText(link);
+    toast(ok ? '已复制观看链接' : ('复制失败，请手动复制：' + link));
+  }
+
+  function init() {
+    const params = new URLSearchParams(location.search);
+    let stored = '';
+    try { stored = localStorage.getItem(LS_KEY) || ''; } catch (e) {}
+    S.room = P.normalizeRoom(params.get('room') || '') || P.normalizeRoom(stored) || P.randomRoom();
+    try { localStorage.setItem(LS_KEY, S.room); } catch (e) {}
+    if (params.get('facing') === 'user') S.facing = 'user';
+    if (QUALITY[params.get('q')]) S.quality = params.get('q');
+
+    $('facingSel').value = S.facing;
+    $('qualitySel').value = S.quality;
+    renderRoom();
+
+    $('startBtn').addEventListener('click', start);
+    $('copyLinkBtn').addEventListener('click', copyViewerLink);
+    $('copyLinkBtn2').addEventListener('click', copyViewerLink);
+    $('newRoomBtn').addEventListener('click', () => {
+      if (S.running) { toast('运行中不能换房间码，先重启页面'); return; }
+      S.room = P.randomRoom();
+      try { localStorage.setItem(LS_KEY, S.room); } catch (e) {}
+      renderRoom();
+    });
+    $('switchLocalBtn').addEventListener('click', () => {
+      switchCamera().catch((e) => toast(e.message || String(e)));
+    });
+    $('restartBtn').addEventListener('click', () => {
+      // 整页重载最干净；房间码在 localStorage 里，autostart=1 自动重新开启
+      location.href = location.pathname + '?autostart=1';
+    });
+
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible') {
+        acquireWakeLock();
+        if (S.audioCtx && S.audioCtx.state === 'suspended') S.audioCtx.resume().catch(() => {});
+        if (S.running) {
+          const vt = S.stream && S.stream.getVideoTracks()[0];
+          if (!vt || vt.readyState === 'ended') restartVideo();
+        }
+      } else if (S.running) {
+        log('页面进入后台（手机相机可能被系统暂停）');
+      }
+    });
+
+    document.addEventListener('pointerdown', () => {
+      if (S.audioCtx && S.audioCtx.state === 'suspended') S.audioCtx.resume().catch(() => {});
+      for (const e of S.calls.values()) {
+        if (e.audioEl && e.audioEl.dataset.needResume) {
+          e.audioEl.play().then(() => { delete e.audioEl.dataset.needResume; }).catch(() => {});
+        }
+      }
+      acquireWakeLock();
+    }, { passive: true });
+
+    startIndicatorLoop();
+
+    // 调试/自动化测试可读
+    window.__pcamCam = S;
+
+    if (params.get('autostart') === '1') start();
+  }
+
+  init();
+})();

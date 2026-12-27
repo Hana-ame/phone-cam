@@ -1,0 +1,57 @@
+name: Release phone-cam
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v0.1.0)'
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+      - name: Resolve tag
+        id: ver
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            TAG="$INPUT_TAG"
+          else
+            TAG="$REF_NAME"
+          fi
+          if [ -z "$TAG" ]; then echo "missing release tag"; exit 1; fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+      - name: Package web/
+        env:
+          TAG: ${{ steps.ver.outputs.tag }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          (cd web && zip -r "../dist/phone-cam-${TAG}.zip" . -x '*.DS_Store')
+          (cd dist && sha256sum "phone-cam-${TAG}.zip" > "phone-cam-${TAG}.zip.sha256")
+          ls -l dist
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.ver.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "dist/phone-cam-${TAG}.zip" "dist/phone-cam-${TAG}.zip.sha256" --clobber
+          else
+            gh release create "$TAG" "dist/phone-cam-${TAG}.zip" "dist/phone-cam-${TAG}.zip.sha256" \
+              --title "phone-cam ${TAG}" --generate-notes
+          fi

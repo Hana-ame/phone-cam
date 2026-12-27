@@ -1,0 +1,119 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+  <meta name="theme-color" content="#0b1220">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-title" content="手机摄像头">
+  <title>手机摄像头 · 摄像头端</title>
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="icon" type="image/png" sizes="192x192" href="icons/icon-192.png">
+  <link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body class="cam">
+<div id="app">
+  <header class="topbar">
+    <div class="brand">
+      <span class="logo">◉</span>
+      <div><b>手机摄像头</b><small>摄像头端 · PeerJS</small></div>
+    </div>
+    <a class="link" href="index.html">观看端 →</a>
+  </header>
+
+  <section id="setupView" class="panel">
+    <h1>把这部手机变成摄像头</h1>
+
+    <div class="room-card">
+      <small>房间码（观看端输入它，或直接打开观看链接）</small>
+      <div id="roomCode" class="room-code">—</div>
+      <div class="room-actions">
+        <button id="copyLinkBtn" class="primary">复制观看链接</button>
+        <button id="newRoomBtn" class="ghost">换一个</button>
+      </div>
+    </div>
+
+    <div class="form-row">
+      <label>镜头
+        <select id="facingSel">
+          <option value="environment">后置</option>
+          <option value="user">前置</option>
+        </select>
+      </label>
+      <label>画质
+        <select id="qualitySel">
+          <option value="720">高清 720p</option>
+          <option value="480">省流 480p</option>
+          <option value="360">更低 360p</option>
+        </select>
+      </label>
+    </div>
+
+    <label class="check-row">
+      <input type="checkbox" id="micChk" checked>
+      <span>同时传手机麦克风的声音（观看端能听到环境声）</span>
+    </label>
+
+    <label class="check-row">
+      <input type="checkbox" id="recChk" checked>
+      <span>开启本地滚动录像（分段存手机浏览器 Storage，超过容量上限自动删最旧）</span>
+    </label>
+
+    <div class="form-row">
+      <label>录像容量上限
+        <select id="capSel">
+          <option value="512">512 MB</option>
+          <option value="1024">1 GB</option>
+          <option value="2048" selected>2 GB</option>
+          <option value="4096">4 GB</option>
+          <option value="8192">8 GB</option>
+        </select>
+      </label>
+      <label>录像分段
+        <select id="segSel">
+          <option value="30">30 秒</option>
+          <option value="60" selected>1 分钟</option>
+          <option value="180">3 分钟</option>
+          <option value="300">5 分钟</option>
+        </select>
+      </label>
+    </div>
+
+    <p id="startErr" class="error" hidden></p>
+    <button id="startBtn" class="primary big">开启摄像头</button>
+    <p class="hint">开启后请把页面留在<b>前台</b>并插上电源：页面会自动申请屏幕常亮，信令断线自动重连。<br>录像存在浏览器 Storage（OPFS），满上限自动删最旧分段，观看端可回看/下载。<br>想要更接近“摄像机”，用浏览器菜单「添加到主屏幕」。</p>
+  </section>
+
+  <section id="liveView" hidden>
+    <div class="cam-stage">
+      <video id="preview" autoplay muted playsinline></video>
+      <div class="cam-top">
+        <div class="pill-col">
+          <span id="camStatus" class="pill">启动中…</span>
+          <span id="recBadge" class="pill ghost" hidden>录像准备中…</span>
+        </div>
+        <span id="wakeBadge" class="pill ghost" hidden>屏幕常亮</span>
+      </div>
+      <div id="talkIndicator" class="talk-indicator" hidden>🔊 远程正在喊话</div>
+      <div class="cam-bottom">
+        <div class="live-room">房间码 <b id="liveRoom"></b> · <a href="#" id="copyLinkBtn2">复制观看链接</a></div>
+        <div class="cam-actions">
+          <button id="switchLocalBtn" class="small">翻镜头</button>
+          <button id="restartBtn" class="small">重启页面</button>
+        </div>
+      </div>
+    </div>
+    <details class="logbox">
+      <summary>运行日志（排查用）</summary>
+      <pre id="camLog"></pre>
+    </details>
+  </section>
+</div>
+<div id="toast" class="toast" hidden></div>
+<script src="vendor/peerjs.min.js"></script>
+<script src="common.js"></script>
+<script src="cam.js"></script>
+</body>
+</html>

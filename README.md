@@ -1,0 +1,80 @@
+# phone-cam · 手机摄像头
+
+把旧手机（Android Chrome / Edge）变成网络摄像头：**网页免安装（PWA）+ PeerJS/WebRTC P2P 串流 + 远程喊话 + 本机 storage 轮转录像**。
+
+- 在线地址（GitHub Pages）：<https://hana-ame.github.io/phone-cam/>
+  - 摄像头端（手机打开）：`/cam.html`
+  - 观看端（手机 / 电脑打开）：`/index.html`
+- 源码：`web/`（纯静态，无构建步骤）；测试：`tests/`
+
+## 功能
+
+- **连接**：PeerJS 信令（默认 `0.peerjs.com` 公开 broker）。摄像头端固定 peer id = `pcam-<12位房间码>`；观看端输入房间码或打开观看链接即可。
+- **串流**：观看端发起 `peer.call`，摄像头端 `call.answer(摄像头流)` 回传视频 + 手机麦克风（环境声）；同一条连接里双向语音。
+- **远程喊话**：观看端「按住说话」（或空格键）才打开观看端麦克风轨，松手关闭；摄像头端显示「🔊 远程正在喊话」并外放。
+- **远程指令**（DataConnection）：切换前后镜头、手电筒、画质 720p/480p/360p、查询状态。
+- **本机滚动录像（storage 轮转）**：
+  - 摄像头端 `MediaRecorder` 分段录制（默认 60 秒/段，可选 30 秒/1/3/5 分钟），每段写成 `recordings/rec-YYYYMMDD-HHMMSS-mmm.webm` 存到浏览器 OPFS。
+  - 总大小超过容量上限（512MB / 1GB / 2GB / 4GB / 8GB，默认 2GB）时自动删除最旧的段（`rotateStorage`）。
+  - 观看端面板可列录像、下载并回放（DataConnection 分块传输，带背压）、删除。
+  - 启动时申请 `navigator.storage.persist()`，尽量避免被系统回收。
+- **自愈**：信令断线 `reconnect()` / `unavailable-id` 退避重建；画面 9 秒不前进自动重拨；视频轨结束自动重启摄像头；切换镜头/重连期间录像自动收尾并续段。
+- **PWA**：添加到主屏幕；Service Worker 联网优先、断网回退缓存。
+- **屏幕常亮**：Wake Lock（页面在前台时）。
+
+## 已知限制（重要）
+
+1. **网页无法在手机熄屏 / 锁屏 / 切后台时继续使用摄像头**（移动浏览器限制）。本方案需要页面留在前台（插电 + 屏幕常亮）。需要「熄屏常驻」请用原生 App（例如 CamRelay）或做原生壳（前台服务）。
+2. **未配置 TURN**：`web/common.js` 里只配了 STUN（`stun.miwifi.com`、`stun.l.google.com`）。同一局域网 / 多数家用 NAT 可直连；跨运营商、对称 NAT 可能连不上，需自建 coturn 并把 TURN 加到 `ICE_SERVERS`。
+3. 录像存在摄像头手机浏览器的站点 Storage（OPFS）里：清除站点数据 / 卸载浏览器会丢；`persist()` 也不保证永不被回收。
+4. 录像编码一般为 webm（VP8+Opus）；部分浏览器可能落到 mp4。
+5. iOS Safari 限制较多（后台、静音、MediaRecorder 行为差异），推荐 Android Chrome / Edge。
+
+## 使用
+
+1. 手机打开 `https://hana-ame.github.io/phone-cam/cam.html`（建议「添加到主屏幕」）。
+2. 选择镜头/画质、麦克风、录像开关与容量上限，点「开启摄像头」，允许摄像头/麦克风权限。
+3. 把房间码或「复制观看链接」发到观看设备，打开 `index.html?room=<房间码>`，点「连接」。
+4. 观看端按住「按住说话」喊话；下方「手机录像」面板可刷新、播放/下载、删除分段。
+
+## 本地调试与测试
+
+```bash
+# 1) 本地静态服务器
+node tests/static-server.mjs 8123
+
+# 2) headless Edge（假摄像头/假麦克风），另开一个终端
+msedge --headless=new --remote-debugging-port=9333 \
+  --user-data-dir=/tmp/pcam-edge-test \
+  --use-fake-ui-for-media-stream --use-fake-device-for-media-stream \
+  --autoplay-policy=no-user-gesture-required about:blank
+
+# 3) 联调（覆盖：双端连接、视频到达、双向音频轨、按住说话、本地录像与轮转、观看端列表/下载/回放、切镜头续录、信令断开重连）
+node tests/e2e.mjs 9333 8123
+```
+
+- 测试用 URL 参数：`cam.html?room=<room>&autostart=1&seg=3&capmb=1`（`seg` 分段秒数，`capmb` 容量上限 MB；`rec=0` 关闭录像）。
+- 调试对象：`window.__pcamCam`（摄像头端状态，含 `rec`）、`window.__pcamViewer`（观看端状态）。
+
+## 部署 / 发布（全部走 GitHub Actions，本机不构建）
+
+- push 到 `main` 且改动 `web/**` 或 `.github/workflows/pages.yml` → `pages.yml` 自动部署到 GitHub Pages（需仓库 Settings → Pages → Source = GitHub Actions）。
+- 推送 `v*` tag（或手动 `workflow_dispatch` 填 tag）→ `release.yml` 把 `web/` 打成 `phone-cam-<tag>.zip` + `.sha256` 并创建 GitHub Release：
+
+```bash
+git tag v0.1.0
+git push origin v0.1.0
+```
+
+## 目录
+
+```
+web/                       # 部署到 Pages 的静态站点
+  cam.html / cam.js        # 摄像头端
+  index.html / viewer.js   # 观看端
+  common.js / style.css    # 公共工具 / 样式
+  sw.js / manifest.webmanifest / icons/
+  vendor/peerjs.min.js     # PeerJS 1.5.4
+tests/                     # 本地静态服务器 + headless Edge e2e
+.github/workflows/         # pages.yml（Pages）+ release.yml（Release zip）
+```
