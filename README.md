@@ -26,9 +26,19 @@
 - **PWA**：添加到主屏幕；Service Worker 联网优先、断网回退缓存。
 - **屏幕常亮**：Wake Lock（页面在前台时）。
 
+## 息屏运行（Android 壳 APK）
+
+网页 / PWA 受浏览器限制，手机锁屏后无法继续用摄像头（必须前台常亮）。要**息屏也能继续推流 + 录像**，用同仓库 `android/` 的 Android 壳：
+
+- 壳是 WebView 加载同一个线上摄像头页（`https://hana-ame.github.io/phone-cam/cam.html`），复用全部网页功能；额外起一个 `camera|microphone` 类型的前台服务（`KeepAliveService`）+ `PARTIAL_WAKE_LOCK` + `WifiLock`，并在权限回调里放行摄像头/麦克风，锁屏后服务仍持有摄像头使用权、CPU/Wi-Fi 不休眠。
+- APK 由 GitHub Actions 构建并挂在 Release 上（如 `v0.2.0` 的 `phone-cam-android-v0.2.0.apk`，debug 签名，直接安装；允许「安装未知来源应用」）。
+- 使用：打开 App → 允许摄像头/麦克风/通知权限（会自动出现「手机摄像头正在运行」常驻通知）→ 点「开启摄像头」→ 按电源键熄屏即可；通知栏「停止」或划掉任务可结束。
+- 手机厂商省电策略（小米/华为/OPPO 等）可能仍会杀后台：把本 App 加入电池优化白名单 / 允许后台运行 / 允许自启动；最好插电。
+- 注意：如果个别机型 WebView 在锁屏时仍暂停摄像头（厂商 WebView 差异），说明需要下一步的纯原生 Camera2 服务版本（不依赖 WebView）；当前先以壳版验证。
+
 ## 已知限制（重要）
 
-1. **网页无法在手机熄屏 / 锁屏 / 切后台时继续使用摄像头**（移动浏览器限制）。本方案需要页面留在前台（插电 + 屏幕常亮）。需要「熄屏常驻」请用原生 App（例如 CamRelay）或做原生壳（前台服务）。
+1. **网页版无法在手机熄屏 / 锁屏 / 切后台时继续使用摄像头**（移动浏览器限制）。网页版需前台常亮；要息屏运行请装上面的 Android 壳 APK（`android/`）。
 2. **未配置 TURN**：`web/common.js` 里只配了 STUN（`stun.miwifi.com`、`stun.l.google.com`）。同一局域网 / 多数家用 NAT 可直连；跨运营商、对称 NAT 可能连不上，需自建 coturn 并把 TURN 加到 `ICE_SERVERS`。
 3. 录像存在摄像头手机浏览器的站点 Storage（OPFS）里：清除站点数据 / 卸载浏览器会丢；`persist()` 也不保证永不被回收。
 4. 录像编码一般为 webm（VP8+Opus）；部分浏览器可能落到 mp4。

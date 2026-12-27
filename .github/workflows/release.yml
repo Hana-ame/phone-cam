@@ -16,6 +16,8 @@ permissions:
 jobs:
   release:
     runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.ver.outputs.tag }}
     steps:
       - name: Checkout
         uses: actions/checkout@v5
@@ -55,3 +57,37 @@ jobs:
             gh release create "$TAG" "dist/phone-cam-${TAG}.zip" "dist/phone-cam-${TAG}.zip.sha256" \
               --title "phone-cam ${TAG}" --generate-notes
           fi
+
+  android:
+    runs-on: ubuntu-latest
+    needs: release
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+      - name: Setup Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+      - name: Build Android debug APK
+        run: gradle -p android assembleDebug --no-daemon
+      - name: Stage APK
+        env:
+          TAG: ${{ needs.release.outputs.tag }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cp android/app/build/outputs/apk/debug/app-debug.apk "dist/phone-cam-android-${TAG}.apk"
+          (cd dist && sha256sum "phone-cam-android-${TAG}.apk" > "phone-cam-android-${TAG}.apk.sha256")
+          ls -l dist
+      - name: Upload APK to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.release.outputs.tag }}
+        run: |
+          set -euo pipefail
+          gh release upload "$TAG" "dist/phone-cam-android-${TAG}.apk" "dist/phone-cam-android-${TAG}.apk.sha256" --clobber
